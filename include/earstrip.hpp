@@ -707,7 +707,7 @@ private:
     int orient(uint32_t a, uint32_t b, uint32_t c) const { return orient(_vertices[a], _vertices[b], _vertices[c]); }
 
     // True when d lies inside the circle through the counterclockwise triangle a, b, c; inexact results count as outside.
-    bool inCircle(uint32_t ia, uint32_t ib, uint32_t ic, uint32_t id) const
+    EARSTRIP_INLINE bool inCircle(uint32_t ia, uint32_t ib, uint32_t ic, uint32_t id) const
     {
         const Vertex a = _vertices[ia], b = _vertices[ib], c = _vertices[ic], d = _vertices[id];
         if (_exactCircle) {
@@ -898,7 +898,7 @@ private:
 
     // Replaces the diagonal e of a convex quad by the other one. With e = a -> b, c its apex and d the apex of its twin,
     // e's triangle becomes a, d, c and the twin's becomes b, c, d; the edges c -> a and d -> b stay in place.
-    void flip(uint32_t e)
+    EARSTRIP_INLINE void flip(uint32_t e)
     {
         const uint32_t f = _twin[e];
         const uint32_t e1 = nextEdge(e), e2 = prevEdge(e), f1 = nextEdge(f), f2 = prevEdge(f);
@@ -923,16 +923,16 @@ private:
         _vertexEdge[d] = f2;
     }
 
-    // Flips the edges on the stack until the triangles beside them are locally Delaunay; each edge on the stack has the
-    // new point as the apex of its triangle. Edges the fill rule sees stay.
-    void legalize()
+    // Every stacked edge faces the inserted vertex, even after a flip. Its twin starts at the other endpoint.
+    // Flip until the adjacent triangles are locally Delaunay, keeping the edges the fill rule sees.
+    void legalize(uint32_t apex)
     {
         // flips only improve, so this ends; the guard keeps a bad float predicate from looping
         for (uint32_t flips = 0; !_stack.empty() && flips <= 64 * _triangleCount + 1024;) {
             const uint32_t e = _stack.back();
             _stack.pop_back();
             const uint32_t f = _twin[e];
-            if (f == None || significant(_wind[e]) || !inCircle(_org[e], _org[nextEdge(e)], _org[prevEdge(e)], _org[prevEdge(f)]))
+            if (f == None || significant(_wind[e]) || !inCircle(_org[e], _org[f], apex, _org[prevEdge(f)]))
                 continue;
             flip(e);
             flips++;
@@ -1012,7 +1012,7 @@ private:
         }
         setHull(q, hi, prev);
         _vertexEdge[q] = prev;
-        legalize();
+        legalize(q);
     }
 
     // ---------- constraints ----------
@@ -1186,7 +1186,7 @@ private:
             splitEdge(where, x);
         else
             extendHull(where, x);
-        legalize();
+        legalize(x);
         return x;
     }
 
@@ -1761,8 +1761,10 @@ private:
         const uint32_t ringCount = (uint32_t)rings.count();
         if (ringCount == 0)
             return Status::Exact;
-        uint32_t total = 0;
-        for (uint32_t r = 0; r < ringCount; ++r)
+        uint32_t total = (uint32_t)rings.size(0);
+        if (ringCount == 1 && (total == 3 || total == 4) && emitSmall(rings, total))
+            return Status::Exact;
+        for (uint32_t r = 1; r < ringCount; ++r)
             total += (uint32_t)rings.size(r);
         if (_nodes.size() < total + 2 * ringCount) {
             const size_t capacity = total + 2 * ringCount;
@@ -1791,7 +1793,7 @@ private:
                     emitConvex(3, area < 0);
                 return Status::Exact;
             }
-            if (count == 4 && convexQuad(area)) {
+            if (count == 4 && convexQuad(_nodes[0], _nodes[1], _nodes[2], _nodes[3], area)) {
                 emitConvex(4, area < 0);
                 return Status::Exact;
             }
@@ -2108,13 +2110,42 @@ private:
         return count;
     }
 
-    // True when all four corners of a single quad turn the way of its area.
-    bool convexQuad(double area) const
+    // A triangle or a strictly convex quad needs no node buffers. Sum the edges in loadRing order so rounding
+    // agrees, and leave quads with repeated points to loadRing to keep the original vertex indices.
+    template <class Rings> EARSTRIP_INLINE bool emitSmall(const Rings &rings, uint32_t count)
     {
-        const Node *n = _nodes.data();
+        auto point = [&](uint32_t i) {
+            Node p{};
+            p.x = rings.x(0, i);
+            p.y = rings.y(0, i);
+            return p;
+        };
+        const Node a = point(0), b = point(1), c = point(2);
+        double area = (a.x - b.x) * (a.y + b.y);
+        area += (b.x - c.x) * (b.y + c.y);
+        if (count == 3) {
+            area += (c.x - a.x) * (c.y + a.y);
+            if (area == 0 || samePos(a, b) || samePos(b, c) || samePos(c, a))
+                return true;
+            _strips.assign({0, 1, 2});
+        } else {
+            const Node d = point(3);
+            area += (c.x - d.x) * (c.y + d.y);
+            area += (d.x - a.x) * (d.y + a.y);
+            if (!convexQuad(a, b, c, d, area))
+                return false;
+            _strips.assign({0, 1, 3, 2});
+        }
+        endStrip(area < 0);
+        return true;
+    }
+
+    // True when all four corners of a single quad turn the way of its area.
+    EARSTRIP_INLINE static bool convexQuad(const Node &a, const Node &b, const Node &c, const Node &d, double area)
+    {
         const double sign = area < 0 ? -1.0 : 1.0;
-        return std::min(std::min(cross(n[3], n[0], n[1]) * sign, cross(n[0], n[1], n[2]) * sign),
-                   std::min(cross(n[1], n[2], n[3]) * sign, cross(n[2], n[3], n[0]) * sign)) > 0;
+        return std::min(std::min(cross(d, a, b) * sign, cross(a, b, c) * sign),
+                   std::min(cross(b, c, d) * sign, cross(c, d, a) * sign)) > 0;
     }
 
     // A convex ring is one zig-zag strip, wound the way the ring runs.

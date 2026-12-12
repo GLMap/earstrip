@@ -938,7 +938,10 @@ int main()
     const std::vector<Pt> square = {{0, 0}, {10, 0}, {10, 10}, {0, 10}};
     check("triangle", {{{0, 0}, {5, 0}, {0, 7}}}, true);
     check("triangle cw", {{{0, 0}, {0, 7}, {5, 0}}}, true);
+    check("triangle with repeated point", {{{0, 0}, {5, 0}, {5, 0}, {0, 7}}}, true);
+    check("triangle collapsed to two points", {{{0, 0}, {5, 0}, {0, 0}}}, true);
     check("convex quad", {square}, true);
+    check("convex quad cw", {reversed(square)}, true);
     check("convex quad cw closed", {{{0, 0}, {0, 10}, {10, 10}, {10, 0}, {0, 0}}}, true);
     check("concave quad", {{{0, 0}, {10, 0}, {3, 3}, {0, 10}}}, true);
     check("concave quad cw", {reversed({{0, 0}, {10, 0}, {3, 3}, {0, 10}})}, true);
