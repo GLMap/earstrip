@@ -32,8 +32,8 @@
 #    endif
 #endif
 
-// Two doubles at a time for the ear test: SSE2, NEON or WebAssembly SIMD, each a baseline of its target (WebAssembly
-// when built with -msimd128). EARSTRIP_NO_SIMD keeps the scalar loop, which gives the same result.
+// Ear tests use pairs of doubles with SSE2, NEON or WebAssembly SIMD (-msimd128). Native builds
+// with vector extensions can filter four grid points at once. EARSTRIP_NO_SIMD keeps the scalar loop.
 #if !defined(EARSTRIP_NO_SIMD)
 #    if defined(__x86_64__) || defined(_M_X64)
 #        include <emmintrin.h>
@@ -45,6 +45,10 @@
 #        include <wasm_simd128.h>
 #        define EARSTRIP_SIMD 1
 #    endif
+#endif
+
+#if defined(EARSTRIP_SIMD) && !defined(__wasm_simd128__) && (defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 9))
+#    define EARSTRIP_GRID 1
 #endif
 
 namespace earstrip {
@@ -342,7 +346,7 @@ template <class Index> class Constrained {
 
     enum class WalkEnd : uint8_t { Target, Vertex, Crossing, Failed };
     enum class Location : uint8_t { Vertex, Edge, Triangle, Outside };
-    enum : uint8_t { Unseen = 0, Seen, Used };
+    enum : uint8_t { Unseen = 0, Open, Outside, Used };
 
     struct Point {
         double x, y;
@@ -438,8 +442,7 @@ public:
         _failed = false;
         if (_pointCount < 3)
             return true;
-        toGrid();
-        sortVertices();
+        sortVertices(toGrid());
         if (_vertexCount < 3 || !collectSegments() || !sweep())
             return true;
         _work = 0;
@@ -525,8 +528,12 @@ private:
 
     // ---------- input ----------
 
+    struct GridBounds {
+        int64_t minX, minY, span;
+    };
+
     // Integer coordinates of the input points and the exactness modes of the predicates.
-    void toGrid()
+    GridBounds toGrid()
     {
         const uint32_t n = _pointCount;
         if (_sorted.size() < n)
@@ -550,6 +557,7 @@ private:
             _wide = false;
             _exactCircle = false;
             _smallArea = false;
+            return {0, 0, (int64_t)GridSize};
         } else {
             int64_t minX = (int64_t)_input[0].x, minY = (int64_t)_input[0].y, maxX = minX, maxY = minY;
             for (uint32_t i = 0; i < n; ++i) {
@@ -564,27 +572,71 @@ private:
             _wide = span > INT32_MAX;
             _exactCircle = span <= SmallSpan;
             _smallArea = span < (1 << 23);
+            return {minX, minY, span};
         }
     }
 
-    // Sorts the points by x, then y, and merges equal ones into vertices; a vertex keeps the last index of its point.
-    void sortVertices()
+    // Before the sweep, _twin has room for six counters per input point and both edge maps can hold a
+    // permutation. Two stable counting passes preserve the input order of ties, including repeated points.
+    template <class T, class First, class Second, class Less>
+    void sortPairs(T *items, uint32_t n, uint64_t range, First first, Second second, Less less)
     {
-        const uint32_t n = _pointCount;
-        SortItem *items = _sorted.data();
-        auto less = [](const SortItem &a, const SortItem &b) { return a.x != b.x ? a.x < b.x : a.y != b.y ? a.y < b.y : a.index < b.index; };
         if (n <= 32) {
             for (uint32_t i = 1; i < n; ++i) {
-                const SortItem item = items[i];
+                const T item = items[i];
                 uint32_t j = i;
                 for (; j > 0 && less(item, items[j - 1]); --j)
                     items[j] = items[j - 1];
                 items[j] = item;
             }
-        } else {
-            sortItems(items, n, less);
+            return;
         }
+        if (n < 128 || range > 6ULL * n || range > 65536) {
+            sortItems(items, n, less);
+            return;
+        }
+
+        uint32_t *ends = _twin.data();
+        auto pass = [&](auto key, const uint32_t *src, uint32_t *dst) {
+            std::fill_n(ends, range, 0);
+            for (uint32_t i = 0; i < n; ++i)
+                ends[key(items[i])]++;
+            for (uint32_t i = 1; i < range; ++i)
+                ends[i] += ends[i - 1];
+            for (uint32_t i = n; i > 0; --i) {
+                const uint32_t j = src ? src[i - 1] : i - 1;
+                dst[--ends[key(items[j])]] = j;
+            }
+        };
+        uint32_t *temp = _hullEdge.data(), *order = _vertexEdge.data();
+        pass(second, nullptr, temp);
+        pass(first, temp, order);
+
+        // Move each cycle in place, marking visited indices by pointing them at themselves.
+        for (uint32_t i = 0; i < n; ++i) {
+            if (order[i] == i)
+                continue;
+            const T item = items[i];
+            uint32_t j = i;
+            while (order[j] != i) {
+                const uint32_t k = order[j];
+                items[j] = items[k];
+                order[j] = j;
+                j = k;
+            }
+            items[j] = item;
+            order[j] = j;
+        }
+    }
+
+    // Sorts the points by x, then y, and merges equal ones into vertices; a vertex keeps the last index of its point.
+    void sortVertices(GridBounds bounds)
+    {
+        const uint32_t n = _pointCount;
+        SortItem *items = _sorted.data();
         reserveVertices(n);
+        auto less = [](const SortItem &a, const SortItem &b) { return a.x != b.x ? a.x < b.x : a.y != b.y ? a.y < b.y : a.index < b.index; };
+        sortPairs(items, n, bounds.span + 1, [&](const SortItem &v) { return v.x - bounds.minX; }, [&](const SortItem &v) { return v.y - bounds.minY; }, less);
         if (_vertexOf.size() < n)
             _vertexOf.resize(n);
         uint32_t count = 0;
@@ -646,17 +698,8 @@ private:
         }
         Segment *s = _segments.data();
         const uint32_t n = (uint32_t)_segments.size();
-        if (n <= 32) {
-            for (uint32_t i = 1; i < n; ++i) {
-                const Segment item = s[i];
-                uint32_t j = i;
-                for (; j > 0 && item.key < s[j - 1].key; --j)
-                    s[j] = s[j - 1];
-                s[j] = item;
-            }
-        } else {
-            sortItems(s, n, [](const Segment &a, const Segment &b) { return a.key < b.key; });
-        }
+        sortPairs(s, n, _vertexCount, [](const Segment &v) { return v.key >> 32; }, [](const Segment &v) { return (uint32_t)v.key; },
+                  [](const Segment &a, const Segment &b) { return a.key < b.key; });
         uint32_t kept = 0;
         for (uint32_t i = 0; i < n;) {
             Segment merged = s[i];
@@ -711,10 +754,11 @@ private:
     {
         const Vertex a = _vertices[ia], b = _vertices[ib], c = _vertices[ic], d = _vertices[id];
         if (_exactCircle) {
-            const int64_t adx = a.x - d.x, ady = a.y - d.y, bdx = b.x - d.x, bdy = b.y - d.y, cdx = c.x - d.x, cdy = c.y - d.y;
-            const int64_t det = (adx * adx + ady * ady) * (bdx * cdy - bdy * cdx) + (bdx * bdx + bdy * bdy) * (cdx * ady - cdy * adx) +
-                                (cdx * cdx + cdy * cdy) * (adx * bdy - ady * bdx);
-            return det > 0;
+            // Use the inserted vertex c as the origin so the coefficients of d can be computed before its coordinates arrive.
+            const int64_t ax = a.x - c.x, ay = a.y - c.y, bx = b.x - c.x, by = b.y - c.y;
+            const int64_t dx = d.x - c.x, dy = d.y - c.y;
+            const int64_t al = ax * ax + ay * ay, bl = bx * bx + by * by, dl = dx * dx + dy * dy;
+            return (al * by - bl * ay) * dx + (bl * ax - al * bx) * dy + (ay * bx - ax * by) * dl > 0;
         }
         const double adx = (double)(a.x - d.x), ady = (double)(a.y - d.y), bdx = (double)(b.x - d.x), bdy = (double)(b.y - d.y);
         const double cdx = (double)(c.x - d.x), cdy = (double)(c.y - d.y);
@@ -898,21 +942,23 @@ private:
 
     // Replaces the diagonal e of a convex quad by the other one. With e = a -> b, c its apex and d the apex of its twin,
     // e's triangle becomes a, d, c and the twin's becomes b, c, d; the edges c -> a and d -> b stay in place.
-    EARSTRIP_INLINE void flip(uint32_t e)
+    template <bool Sweep = false> EARSTRIP_INLINE void flip(uint32_t e)
     {
         const uint32_t f = _twin[e];
         const uint32_t e1 = nextEdge(e), e2 = prevEdge(e), f1 = nextEdge(f), f2 = prevEdge(f);
         const uint32_t a = _org[e], b = _org[f], c = _org[e2], d = _org[f2];
         const uint32_t te = _twin[e1], tf = _twin[f1];
-        const Wind we = _wind[e1], wf = _wind[f1];
         _org[e1] = d;
         _org[f1] = c;
         link(e, tf);
-        _wind[e] = wf;
         link(f, te);
-        _wind[f] = we;
         link(e1, f1);
-        _wind[e1] = _wind[f1] = Wind{0, 0};
+        // All winding numbers stay zero until the first segment is inserted.
+        if constexpr (!Sweep) {
+            _wind[e] = _wind[f1];
+            _wind[f] = _wind[e1];
+            _wind[e1] = _wind[f1] = Wind{0, 0};
+        }
         if (tf == None)
             _hullEdge[a] = e;
         if (te == None)
@@ -925,21 +971,25 @@ private:
 
     // Every stacked edge faces the inserted vertex, even after a flip. Its twin starts at the other endpoint.
     // Flip until the adjacent triangles are locally Delaunay, keeping the edges the fill rule sees.
-    void legalize(uint32_t apex)
+    template <bool Sweep = false> void legalize(uint32_t apex)
     {
-        // flips only improve, so this ends; the guard keeps a bad float predicate from looping
-        for (uint32_t flips = 0; !_stack.empty() && flips <= 64 * _triangleCount + 1024;) {
-            const uint32_t e = _stack.back();
+        uint32_t flips = 0;
+        while (!_stack.empty()) {
+            uint32_t e = _stack.back();
             _stack.pop_back();
-            const uint32_t f = _twin[e];
-            if (f == None || significant(_wind[e]) || !inCircle(_org[e], _org[f], apex, _org[prevEdge(f)]))
-                continue;
-            flip(e);
-            flips++;
-            _stack.push_back(e);
-            _stack.push_back(prevEdge(f));
+            while (true) {
+                const uint32_t f = _twin[e];
+                if (f == None || (!Sweep && significant(_wind[e])) || !inCircle(_org[e], _org[f], apex, _org[prevEdge(f)]))
+                    break;
+                flip<Sweep>(e);
+                if (++flips > 64 * _triangleCount + 1024) { // guard against a bad float predicate
+                    _stack.clear();
+                    return;
+                }
+                _stack.push_back(e);
+                e = prevEdge(f); // process the second edge immediately
+            }
         }
-        _stack.clear();
     }
 
     // ---------- Delaunay triangulation of the vertices ----------
@@ -1012,7 +1062,7 @@ private:
         }
         setHull(q, hi, prev);
         _vertexEdge[q] = prev;
-        legalize(q);
+        legalize<true>(q);
     }
 
     // ---------- constraints ----------
@@ -1432,12 +1482,14 @@ private:
         if (start == None)
             return;
         _triangleWind[start / 3] = _wind[start];
-        _state[start / 3] = Seen;
+        _state[start / 3] = keep(_wind[start]) ? Open : Outside;
         _stack.clear();
         _stack.push_back(start / 3);
         while (!_stack.empty()) {
             const uint32_t t = _stack.back();
             _stack.pop_back();
+            if (_state[t] == Used)
+                continue; // already explored while growing a strip
             explore(t);
             if (open(t))
                 walkStrip(t);
@@ -1445,7 +1497,7 @@ private:
     }
 
     // A kept triangle whose winding is known and that is in no strip yet.
-    bool open(uint32_t t) const { return _state[t] == Seen && keep(_triangleWind[t]); }
+    bool open(uint32_t t) const { return _state[t] == Open; }
 
     // Gives the unseen neighbors of t their winding and queues them.
     void explore(uint32_t t)
@@ -1463,7 +1515,7 @@ private:
                 assert(sameForRule(_triangleWind[n], nw));
                 continue;
             }
-            _state[n] = Seen;
+            _state[n] = keep(nw) ? Open : Outside;
             _triangleWind[n] = nw;
             _stack.push_back(n);
         }
@@ -1626,8 +1678,10 @@ private:
     static constexpr uint32_t None = UINT32_MAX;
     // Joining a hole to the boundary scans the boundary: with more rings the constrained triangulation is faster
     static constexpr uint32_t MaxEarRings = 128;
-    // Up to this many blockers an ear test scans them all; more are sorted into buckets of about BlockersPerBucket.
+    // Sort longer blocker lists into buckets of about BlockersPerBucket along their longer axis.
     static constexpr uint32_t SmallBlockers = 32;
+    // With four points per test, a linear scan stays faster up to a higher threshold.
+    static constexpr uint32_t SmallGridBlockers = 80;
     static constexpr double BlockersPerBucket = 2.0;
     // Fewer blockers than this are tested one by one: two at a time pays from here on.
     static constexpr uint32_t FewBlockers = 6;
@@ -1682,6 +1736,7 @@ private:
     double _bucketOrigin = 0, _bucketScale = 0;
     uint32_t _buckets = 1;
     bool _axisY = false;
+    bool _grid = false;        // four-lane filter is safe for the entire boundary
     uint32_t _live = 0;         // blockers still reflex
     uint32_t _built = 0;        // items in the index when it was built
     uint32_t _blockerCount = 0; // blockers found by the last classification
@@ -1772,9 +1827,9 @@ private:
             _samePos.resize(capacity);
             _slot.resize(capacity);
             _blockers.resize(capacity);
-            // an ear test reads the coordinates in pairs
-            _itemX.resize(capacity + 1);
-            _itemY.resize(capacity + 1);
+            // An ear test reads up to four blockers at a time.
+            _itemX.resize(capacity + 3);
+            _itemY.resize(capacity + 3);
             _itemNode.resize(capacity);
         }
 
@@ -1801,6 +1856,9 @@ private:
                 emitConvex(count, area < 0);
                 return Status::Exact;
             }
+#if defined(EARSTRIP_GRID)
+            _grid = onGrid(count);
+#endif
             return finish(_careful ? clipLoops(0, count) : clip(0, count));
         }
 
@@ -1846,6 +1904,9 @@ private:
             joinTouchingRings(hole.first, hole.count);
         }
         const uint32_t boundary = classifyCycle(0);
+#if defined(EARSTRIP_GRID)
+        _grid = onGrid(used);
+#endif
         return finish(_careful ? clipLoops(0, boundary) : clip(0, boundary));
     }
 
@@ -1858,7 +1919,7 @@ private:
         return _droppedHoles ? Status::HolesLeftOut : Status::Exact;
     }
 
-    // Copies ring r into nodes from first on, skipping repeated points; returns the kept count, twice the signed area
+    // Copies ring r into nodes from first on, skipping repeated points. Returns the kept count, the sign of the area
     // and the rightmost node.
     template <class Rings> uint32_t loadRing(const Rings &rings, uint32_t r, uint32_t first, uint32_t indexBase, double &area, uint32_t &rightmost)
     {
@@ -1870,25 +1931,28 @@ private:
         n[0].x = lastX;
         n[0].y = lastY;
         n[0].index = (Index)indexBase;
+        // Measure y from the first point so a small ring far from the origin retains its winding.
+        const double originY = lastY;
         uint32_t count = 1, right = 0;
         for (uint32_t i = 1; i < size; ++i) {
             const double x = rings.x(r, i), y = rings.y(r, i);
+            if (x == lastX && y == lastY)
+                continue;
             Node &node = n[count];
             node.x = x;
             node.y = y;
             node.index = (Index)(indexBase + i);
-            // a repeated point adds nothing to the area and is overwritten by the next one
-            sum += (lastX - x) * (lastY + y);
+            sum += (lastX - x) * ((lastY - originY) + (y - originY));
             right = x > rightX ? count : right;
             rightX = x > rightX ? x : rightX;
-            count += x != lastX || y != lastY;
+            ++count;
             lastX = x;
             lastY = y;
         }
-        sum += (lastX - n[0].x) * (lastY + n[0].y);
+        sum += (lastX - n[0].x) * (lastY - originY);
         while (count > 1 && samePos(n[count - 1], n[0]))
             count--;
-        area = sum;
+        area = count == 3 ? triangleTurn(n[0], n[1], n[2]) : sum;
         rightmost = first + (right < count ? right : 0);
         return count;
     }
@@ -2110,8 +2174,50 @@ private:
         return count;
     }
 
-    // A triangle or a strictly convex quad needs no node buffers. Sum the edges in loadRing order so rounding
-    // agrees, and leave quads with repeated points to loadRing to keep the original vertex indices.
+    // A nearly flat triangle can lose its winding even when subtracting the coordinates.
+    // Sum the six signed products as a floating-point expansion, least significant term first.
+    // Each product splits into two doubles and adding a double grows the expansion by at most one.
+    static double slowTurn(const Node &a, const Node &b, const Node &c)
+    {
+        double terms[12]{};
+        int count = 0;
+        auto add = [&](double value) {
+            int kept = 0;
+            for (int i = 0; i < count; ++i) {
+                const double t = terms[i], sum = value + t, part = sum - value;
+                const double error = (value - (sum - part)) + (t - part);
+                if (error != 0)
+                    terms[kept++] = error;
+                value = sum;
+            }
+            if (value != 0)
+                terms[kept++] = value;
+            count = kept;
+        };
+        auto product = [&](double x, double y) {
+            const double p = x * y;
+            add(std::fma(x, y, -p));
+            add(p);
+        };
+        product(a.x, b.y);
+        product(-a.y, b.x);
+        product(b.x, c.y);
+        product(-b.y, c.x);
+        product(c.x, a.y);
+        product(-c.y, a.x);
+        return count ? terms[count - 1] : 0;
+    }
+
+    // Only the sign is used. Each product includes two rounded differences and a multiplication.
+    EARSTRIP_INLINE static double triangleTurn(const Node &a, const Node &b, const Node &c)
+    {
+        const double left = (b.x - a.x) * (c.y - a.y), right = (b.y - a.y) * (c.x - a.x);
+        const double det = left - right;
+        const double bound = (std::abs(left) + std::abs(right)) * (4 * std::numeric_limits<double>::epsilon());
+        return std::abs(det) > bound || bound == 0 ? det : slowTurn(a, b, c);
+    }
+
+    // A triangle or a strictly convex quad needs no node buffers.
     template <class Rings> EARSTRIP_INLINE bool emitSmall(const Rings &rings, uint32_t count)
     {
         auto point = [&](uint32_t i) {
@@ -2121,26 +2227,24 @@ private:
             return p;
         };
         const Node a = point(0), b = point(1), c = point(2);
-        double area = (a.x - b.x) * (a.y + b.y);
-        area += (b.x - c.x) * (b.y + c.y);
         if (count == 3) {
-            area += (c.x - a.x) * (c.y + a.y);
-            if (area == 0 || samePos(a, b) || samePos(b, c) || samePos(c, a))
-                return true;
-            _strips.assign({0, 1, 2});
-        } else {
-            const Node d = point(3);
-            area += (c.x - d.x) * (c.y + d.y);
-            area += (d.x - a.x) * (d.y + a.y);
-            if (!convexQuad(a, b, c, d, area))
-                return false;
-            _strips.assign({0, 1, 3, 2});
+            const double area = triangleTurn(a, b, c);
+            if (area != 0) {
+                _strips.assign({0, 1, 2});
+                endStrip(area < 0);
+            }
+            return true;
         }
+        const Node d = point(3);
+        const double area = cross(a, b, c);
+        if (!convexQuad(a, b, c, d, area))
+            return false;
+        _strips.assign({0, 1, 3, 2});
         endStrip(area < 0);
         return true;
     }
 
-    // True when all four corners of a single quad turn the way of its area.
+    // True when all four corners of a single quad turn in the given direction.
     EARSTRIP_INLINE static bool convexQuad(const Node &a, const Node &b, const Node &c, const Node &d, double area)
     {
         const double sign = area < 0 ? -1.0 : 1.0;
@@ -2371,7 +2475,7 @@ private:
         _live = _built = count;
         _buckets = 1;
         // a short list stays as the classification wrote it
-        if (count <= SmallBlockers)
+        if (count <= (_grid ? SmallGridBlockers : SmallBlockers))
             return;
         // the items are written in bucket order, so their nodes are read from a copy
         uint32_t *blockers = _blockers.data();
@@ -2413,6 +2517,52 @@ private:
     uint32_t bucket(double u) const { return (uint32_t)std::clamp((int64_t)((u - _bucketOrigin) * _bucketScale), (int64_t)0, (int64_t)_buckets - 1); }
     uint32_t bucketOf(const Node &v) const { return bucket(_axisY ? v.y : v.x); }
 
+#if defined(EARSTRIP_GRID)
+    // Integer coordinates within ±2^23 and all their differences fit exactly into a float.
+    bool onGrid(uint32_t used) const
+    {
+        if (_blockerCount < FewBlockers)
+            return false;
+        using D = double __attribute__((vector_size(16)));
+        using M = int64_t __attribute__((vector_size(16)));
+        M ok = {-1, -1};
+        for (uint32_t i = 0; i < used; ++i) {
+            const Node &v = _nodes[i];
+            const D p = {v.x, v.y}, integers = {std::trunc(v.x), std::trunc(v.y)};
+            ok &= (p <= (double)(1 << 23)) & (p >= (double)-(1 << 23)) & (integers == p);
+        }
+        return ok[0] && ok[1];
+    }
+
+    // Compare the two products directly. Rounding them to float can create a tie, but cannot reverse
+    // their order. The double check in emptyTriangle resolves such ties and rejects corner copies.
+    EARSTRIP_INLINE static uint32_t gridMask(const double *xs, const double *ys, uint32_t count, const Node &a, const Node &b, const Node &c)
+    {
+        using D = double __attribute__((vector_size(32)));
+        using F = float __attribute__((vector_size(16)));
+        using M = uint32_t __attribute__((vector_size(16)));
+        auto load = [](const double *p) {
+            D v;
+            std::memcpy(&v, p, sizeof(v));
+            return __builtin_convertvector(v, F);
+        };
+        auto left = [](F ax, F ay, F bx, F by, F px, F py) {
+            return (bx - ax) * (py - ay) >= (by - ay) * (px - ax);
+        };
+        const F ax = F{} + (float)a.x, ay = F{} + (float)a.y;
+        const F bx = F{} + (float)b.x, by = F{} + (float)b.y;
+        const F cx = F{} + (float)c.x, cy = F{} + (float)c.y;
+        M hits{}, bit = {1, 2, 4, 8};
+        for (uint32_t i = 0; i < count; i += 4) {
+            const F px = load(xs + i), py = load(ys + i);
+            const auto ab = left(ax, ay, bx, by, px, py), bc = left(bx, by, cx, cy, px, py), ca = left(cx, cy, ax, ay, px, py);
+            hits |= bit & (M)(ab & bc & ca);
+            bit <<= 4;
+        }
+        return (hits[0] | hits[1] | hits[2] | hits[3]) & (uint32_t)((uint64_t(1) << count) - 1);
+    }
+#endif
+
     // Marks the blockers among count items, 64 at most, that lie in the closed triangle a, b, c (counter-clockwise): bit
     // k is item k. Without branches; reads one item past an odd count.
     EARSTRIP_INLINE static uint64_t insideMask(const double *xs, const double *ys, uint32_t count, const Node &a, const Node &b, const Node &c)
@@ -2450,12 +2600,17 @@ private:
     {
         const double *xs = _itemX.data(), *ys = _itemY.data();
         const uint32_t *slot = _slot.data();
-        for (uint32_t base = begin; base < end; base += 64) {
-            uint64_t hits = insideMask(xs + base, ys + base, std::min(end - base, 64u), a, b, c);
+        for (uint32_t base = begin; base < end; base += 32) {
+            const uint32_t count = std::min(end - base, 32u);
+#if defined(EARSTRIP_GRID)
+            uint32_t hits = _grid ? gridMask(xs + base, ys + base, count, a, b, c) : (uint32_t)insideMask(xs + base, ys + base, count, a, b, c);
+#else
+            uint32_t hits = (uint32_t)insideMask(xs + base, ys + base, count, a, b, c);
+#endif
             // the neighbors lie in the triangle whenever they are blockers
             const uint32_t sa = slot[ia] - base, sc = slot[ic] - base;
-            hits &= ~((uint64_t)(a.indexed & (sa < 64)) << (sa & 63));
-            hits &= ~((uint64_t)(c.indexed & (sc < 64)) << (sc & 63));
+            hits &= ~((uint32_t)(a.indexed & (sa < 32)) << (sa & 31));
+            hits &= ~((uint32_t)(c.indexed & (sc < 32)) << (sc & 31));
             while (hits) {
                 const uint32_t i = base + detail::lowestBit(hits);
                 hits &= hits - 1;
@@ -2495,13 +2650,18 @@ private:
 
     EARSTRIP_INLINE bool isEar(uint32_t v) const
     {
+        const Node &b = _nodes[v];
+        return isEar(b.prev, v, b.next);
+    }
+
+    EARSTRIP_INLINE bool isEar(uint32_t ia, uint32_t v, uint32_t ic) const
+    {
         const Node *n = _nodes.data();
         const Node &b = n[v];
         if (b.reflex)
             return false;
         if (_live == 0)
             return true;
-        const uint32_t ia = b.prev, ic = b.next;
         const Node &a = n[ia], &c = n[ic];
         if (_buckets == 1)
             return _live < FewBlockers ? emptyTriangleFew(_live, a, b, c, ia, ic) : emptyTriangle(0, _live, a, b, c, ia, ic);
@@ -2847,7 +3007,7 @@ private:
             }
             stall = 0;
             cleaned = false;
-            uint32_t a = n[v].prev, b = n[v].next;
+            const uint32_t a = n[v].prev, b = n[v].next;
             unlink(v);
             count--;
             put(n[v].index);
@@ -2867,27 +3027,44 @@ private:
                 v = n[b].next;
                 continue;
             }
-            // Zig-zag: the next ear alternates between the two ends of the last cut.
+
+            // The strip grows across the edge p-q. Cut p and try q next. Only the links pointing
+            // away from this edge are needed until the strip ends. The new endpoint z is a neighbor
+            // of the next ear, so its blocker status cannot affect that test.
+            uint32_t p = sideA ? a : b, q = sideA ? b : a;
             while (true) {
-                if (sideA) {
-                    const uint32_t z = n[a].prev;
-                    put(n[z].index);
-                    unlink(a);
-                    a = z;
-                } else {
-                    const uint32_t z = n[b].next;
-                    put(n[z].index);
-                    unlink(b);
-                    b = z;
+                const uint32_t z = sideA ? n[p].prev : n[p].next;
+                put(n[z].index);
+                if (--count < 3) {
+                    endStrip(firstA);
+                    return true;
                 }
-                count--;
+                const uint32_t removed = p;
+                p = q;
+                q = z;
                 sideA = !sideA;
-                if (count < 3 || !isEar(sideA ? a : b))
+                const uint32_t prev = sideA ? n[p].prev : q, next = sideA ? q : n[p].next;
+                refreshCorner(n[p], n[prev], n[next], p);
+                if (!isEar(prev, p, next)) {
+                    // On a crossing boundary p can have turned convex at the skipped update and
+                    // reflex again now. Once convex it must stay out of the blocker index.
+                    if (n[p].indexed && (sideA ? cross(n[prev], n[p], n[removed]) : cross(n[removed], n[p], n[next])) > 0)
+                        dropBlocker(n[p], p);
                     break;
+                }
+            }
+            if (sideA) {
+                n[p].next = q;
+                n[q].prev = p;
+                refreshCorner(n[q], n[p], n[n[q].next], q);
+            } else {
+                n[p].prev = q;
+                n[q].next = p;
+                refreshCorner(n[q], n[n[q].prev], n[p], q);
             }
             // v, a, b runs clockwise when the strip went on at a first
             endStrip(firstA);
-            v = sideA ? b : a;
+            v = q;
         }
         return true;
     }

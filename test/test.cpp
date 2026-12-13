@@ -861,6 +861,29 @@ static void constrainedTests()
         const bool good = ears.run(grid) == earstrip::Status::Exact;
         printf("%-38s %s\n", "ears alone: 200 holes", good ? "PASS" : "FAIL");
         bad += !good;
+
+        // Close each ring with a duplicate and cross both axes. Scaling by 16 makes the coordinates sparse
+        // enough for comparison sorting. Both paths must retain the last occurrence of each vertex.
+        for (auto &ring : grid) {
+            ring.push_back(ring.front());
+            for (P &p : ring) {
+                p[0] -= 200;
+                p[1] -= 100;
+            }
+        }
+        earstrip::Triangulator<uint32_t> dense, sparse;
+        bool same = dense.run(grid) == earstrip::Status::Constrained;
+        for (auto &ring : grid)
+            for (P &p : ring)
+                for (double &c : p)
+                    c *= 16;
+        same &= sparse.run(grid) == earstrip::Status::Constrained;
+        same &= !dense.strips().empty() && dense.strips() == sparse.strips() && dense.stripEnds() == sparse.stripEnds() &&
+                dense.stripClockwise() == sparse.stripClockwise();
+        for (uint32_t index : dense.strips())
+            same &= index % 5 != 0;
+        printf("%-38s %s\n", "constrained: repeated vertices", same ? "PASS" : "FAIL");
+        bad += !same;
     }
     // lon/lat: rounded to the grid, the crossing comes back within a grid step
     {
@@ -962,6 +985,8 @@ int main()
     // a spike makes the ring non-simple: its ears may be cut before the cleanup sees it, so refusing is allowed
     check("zero width spike", {{{0, 0}, {10, 0}, {10, 10}, {5, 10}, {5, 15}, {5, 10}, {0, 10}}}, true, false, true, true);
     check("zero width notch", {{{0, 0}, {10, 0}, {10, 10}, {5, 10}, {5, 5}, {5, 10}, {0, 10}}}, true, false, true, true);
+    // Twice the signed area is -1, but the two products in the determinant round to the same double.
+    check("thin integer triangle", {{{0, -67108864}, {134217728, 67108863}, {134217727, 67108862}}}, true);
     check("all collinear", {{{0, 0}, {5, 0}, {10, 0}}}, true);
     check("two distinct points", {{{0, 0}, {5, 0}, {0, 0}, {5, 0}}}, true);
     check("empty", {{}}, true);
@@ -1048,7 +1073,67 @@ int main()
         true);
     check("world-scale L", {scaled({{0, 0}, {10, 0}, {10, 4}, {4, 4}, {4, 10}, {0, 10}}, big / 10)}, true);
 
+    // The points differ by one representable step. Summing products of absolute y
+    // and tiny dx used to lose this triangle, even though its local cross is exact.
+    {
+        constexpr double u = 0x1p-46;
+        const double tiny[] = {123, 78, 123 + u, 78, 123, 78 + u, 123, 78};
+        const double tinyCW[] = {123, 78, 123, 78 + u, 123 + u, 78, 123, 78};
+        earstrip::Triangulator<uint32_t> t;
+        bool good = true;
+        for (int n : {3, 4}) {
+            for (const double *p : {tiny, tinyCW}) {
+                good &= t.run(p, n) == earstrip::Status::Exact && t.strips().size() == 3 && t.stripEnds().size() == 1 &&
+                        t.stripClockwise().size() == 1 && (t.stripClockwise()[0] != 0) == (p == tinyCW);
+            }
+        }
+        printf("%-38s %s\n", "tiny translated triangles", good ? "PASS" : "FAIL");
+        failures += !good;
+    }
+
+    // Here rounding the coordinate differences alone can lose the sign of the turn.
+    {
+        const double thin[] = {47.666600000000003, 1, 46.559125000000002, 0.42041249851726459, 45.451650000000001, -0.1591750029654708};
+        earstrip::Triangulator<uint32_t> t;
+        const bool good = t.run(thin, 3) == earstrip::Status::Exact && t.strips().size() == 3 && t.stripClockwise().size() == 1 && t.stripClockwise().front();
+        printf("%-38s %s\n", "thin floating-point triangle", good ? "PASS" : "FAIL");
+        failures += !good;
+    }
+
+    // The ear at vertex 0 has diagonal (n, n+d) -> (0, 0). The side test of the reflex point (1, 1)
+    // is d, while the two products tie in float for large n. The comb keeps the SIMD test in use.
+    for (int d : {-1, 1}) {
+        for (int offset : {0, 1 << 24}) {
+            const int n = offset ? 5 : 1 << 22;
+            std::vector<Pt> ring = {{offset + n, 0}, {offset + n, n + d}, {offset + 1, 1}};
+            for (int i = 1; i <= 13; ++i)
+                ring.push_back({offset + 2 - i, i % 2 ? 20 : 10});
+            ring.push_back({offset - 11, 0});
+            ring.push_back({offset, 0});
+            check(offset ? "large translated comb" : "rounded product tie", {ring}, true);
+            const auto &indices = clipper.getStrips();
+            const uint32_t first = d > 0 ? 1 : 0;
+            if (indices.empty() || indices.front() != first) {
+                printf("%-38s FAIL\n", "wrong first ear");
+                failures++;
+            }
+            if (offset) {
+                // Now within the magnitude bound but off the grid. Rounding (offset + 1) / 4 to float
+                // would move the blocker across the diagonal for d = 1.
+                std::vector<std::array<double, 2>> small;
+                for (Pt p : ring)
+                    small.push_back({p.x / 4.0, p.y / 4.0});
+                if (clipper.t.run(std::vector<decltype(small)>{small}) != earstrip::Status::Exact || indices.empty() || indices.front() != first) {
+                    printf("%-38s FAIL\n", "fractional comb");
+                    failures++;
+                }
+            }
+        }
+    }
+
     // Invalid input.
+    // A corner exposed while growing the strip becomes convex, then reflex again at the next cut.
+    check("crossing inside a strip", {{{13, 12}, {3, 9}, {8, 0}, {18, 20}, {0, 1}, {11, 6}, {20, 3}}}, false);
     check("bow tie", {{{0, 0}, {10, 10}, {10, 0}, {0, 10}}}, false);
     check("bow tie asymmetric", {{{0, 0}, {20, 20}, {20, 0}, {0, 10}}}, false);
     check("hole outside", {square, {{20, 20}, {30, 20}, {30, 30}}}, true, true);

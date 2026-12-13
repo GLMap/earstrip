@@ -6,7 +6,7 @@ constrained Delaunay triangulation instead of keeping whatever triangles the ear
 library, and a WebAssembly build for JavaScript that takes the same arguments as
 [earcut](https://github.com/mapbox/earcut).
 
-On 3.7 million polygons of a real map it is 31% faster than earcut.hpp in C++ and 1.6 to 2.3 times faster than
+On 3.7 million polygons of a real map, version 0.3.0 ran 31% faster than earcut.hpp in C++ and 1.6 to 2.3 times faster than
 earcut.js in the browser, and 7 to 9 times faster on polygons with thousands of holes. It is the triangulator of the
 [GLMap](https://globus.software) map engine, which cuts every building, park and lake of an offline map on the phone
 with it.
@@ -77,23 +77,27 @@ their crossings split into loops, each filled by the even-odd rule, and the last
 The ideas behind earstrip and what each of them saves are told step by step in
 [Cutting map polygons into triangles](https://globus.software/blog/2026/10/16/cutting-map-polygons/).
 
-Only a reflex vertex can stop a corner from being an ear, so the ear test reads the dents of the polygon alone. A
-branch-free pass marks the dents inside the ear's triangle, and only those get an exact check; past 32 dents they are
-sorted into buckets along the longer axis, and a test reads only the buckets its triangle spans. From six dents on the
-pass takes two at a time with SSE2 on x86-64, NEON on arm64 and WebAssembly SIMD (`-msimd128`; the npm package loads
-a module without it in engines that lack it); the result is the same as that of the scalar loop, which
-`EARSTRIP_NO_SIMD` keeps. After an ear is cut, its neighbours are tried first, and every ear cut there adds one index
-to the strip. Convex rings, triangles and quads need no tests at all.
+Only a reflex vertex can stop a corner from being an ear, so the ear test reads the dents of the polygon alone.
+From six dents on it tests two at a time with SSE2, NEON or WebAssembly SIMD. For integer coordinates within ±2²³,
+native Clang and GCC builds on x86-64 and arm64 can filter four at a time. The differences fit exactly in a float.
+Rounding can make the products compare equal, so every possible hit is checked again in double.
+`EARSTRIP_NO_SIMD` keeps the scalar loop.
+
+Above 32 dents (80 with the four-point filter), the test reads only the buckets along the longer axis that the
+triangle spans. After cutting an ear, earstrip tries its neighbours first. Each cut there adds one index to the
+strip. The two ends of the strip carry the new edge until the strip stops, when the boundary links are updated.
+Convex rings, triangles and quads need no ear tests.
 
 Holes are joined to the outer ring by Eberly's bridges, rightmost first, with the cases tile grids produce: a vertex
 lying on the ray, and a hole that touches the outer ring at a vertex or inside an edge. With four holes or more a
 bridge passes over the boundary in blocks of 16 vertices, skipping those whose edges its ray cannot meet. The
 predicates are exact for integer coordinates within ±2²⁵ in the ears and for 32-bit integers in the constrained
-triangulation, which rounds other input to a 2³⁰ grid over the polygon's bounding box.
+triangulation, which rounds other input to a 2³⁰ grid over the polygon's bounding box. For dense integer ranges the
+constrained triangulation sorts vertices and segments in two stable counting passes using the sweep's buffers.
 
 ## Numbers
 
-OpenStreetMap polygons in tile coordinates, one thread of an Apple M4 Pro, best of 7 runs:
+Measurements for earstrip 0.3.0 on OpenStreetMap polygons in tile coordinates, one thread of an Apple M4 Pro, best of 7 runs:
 
 | | earstrip | earcut |
 | --- | ---: | ---: |
