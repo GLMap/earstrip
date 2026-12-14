@@ -138,21 +138,27 @@ setConstrained(true);
 sameDirect('200 holes', grid, gridHoles);
 sameDirect('lon/lat ring', lonlat, []);
 {
-    const polys = [square, withHole, bowTie, grid];
-    const holesOf = [[], [4], [], gridHoles];
+    const polys = [[], square, withHole, [1, 1], bowTie, grid, cw, [0, 0, 0, 10, 10, 0], []];
+    const holesOf = [[], [], [4], [], [], gridHoles, [], [], []];
     const total = polys.reduce((a, p) => a + p.length / 2, 0), totalHoles = holesOf.reduce((a, h) => a + h.length, 0);
     const flat = new Float64Array(2 * total), starts = new Uint32Array(polys.length + 1), hs = new Uint32Array(polys.length + 1), hl = [];
+    const expected = [], offsets = [0];
     let v = 0;
     polys.forEach((p, k) => {
         flat.set(p, 2 * v);
         starts[k] = v;
         hs[k] = hl.length;
         hl.push(...holesOf[k]);
+        for (const index of earstrip(p, holesOf[k])) expected.push(v + index);
+        offsets.push(expected.length);
         v += p.length / 2;
     });
     starts[polys.length] = v;
     hs[polys.length] = hl.length;
+    shrink();
     const easy = batch(flat, starts, new Uint32Array(hl), hs);
+    check('batch matches individual lists and offsets', easy.indices.length === expected.length &&
+        easy.indices.every((x, i) => x === expected[i]) && easy.offsets.length === offsets.length && easy.offsets.every((x, i) => x === offsets[i]));
     let input = direct.batchInput(polys.length, total, totalHoles);
     input.coords.set(flat);
     input.polygonStarts.set(starts);
@@ -170,6 +176,8 @@ sameDirect('lon/lat ring', lonlat, []);
     for (let k = 0; k < easy.indices.length; k += 3) listed.push([easy.indices[k], easy.indices[k + 1], easy.indices[k + 2]]);
     good = good && restart.map(key).sort().join(';') === listed.map(key).sort().join(';');
     check('direct: batch, triangles and restart', good);
+    const empty = direct.batch(0);
+    check('direct: empty batch after a full one', empty.indices.length === 0 && empty.offsets.length === 1 && empty.offsets[0] === 0);
 }
 
 // The input views follow the buffers when other calls move them.

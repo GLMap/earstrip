@@ -201,6 +201,33 @@ EXPORT(reserveBatch) uint32_t *reserveBatch(uint32_t polygons)
 }
 EXPORT(batchHoleStarts) uint32_t *batchHoleStarts() { return holeStarts.data(); }
 
+// Estimate the output before writing it. A simple boundary gives n - 2 triangles and joining
+// a hole adds two corners. Empty polygons must not reduce the estimate for other polygons.
+static void reserveOutput(uint32_t polygons, bool restart)
+{
+    if (!polygons)
+        return;
+    const uint64_t holeCount = holeStarts[polygons] - holeStarts[0];
+    uint64_t estimate;
+    if (restart) {
+        // About two indices per corner, with extra restarts around holes.
+        const uint64_t corners = starts[polygons] - starts[0] + 2 * holeCount;
+        estimate = 2 * (corners + holeCount);
+    } else {
+        uint64_t triangles = 2 * holeCount;
+        for (uint32_t k = 0; k < polygons; ++k) {
+            const uint32_t n = starts[k + 1] - starts[k];
+            triangles += n > 2 ? n - 2 : 0;
+        }
+        estimate = 3 * triangles;
+    }
+    if (estimate > output.capacity() && estimate <= output.max_size()) {
+        // Release the previous batch before growing. WebAssembly memory cannot shrink.
+        decltype(output)().swap(output);
+        output.reserve((size_t)estimate);
+    }
+}
+
 // Triangle lists of many polygons at once: polygon k has the vertices [starts[k], starts[k + 1]) of the coordinates
 // and the holes holeBuffer()[holeStarts[k] .. holeStarts[k + 1]), counted from its first vertex. Indices in the
 // output count from the first vertex of the batch; offsets() gives where each polygon's indices begin.
@@ -209,21 +236,17 @@ EXPORT(triangulateBatch) uint32_t triangulateBatch(uint32_t polygons, uint32_t d
 {
     output.clear();
     offsets.resize(polygons + 1);
-    triangulator.setTriangleList(mode == 0);
+    reserveOutput(polygons, mode == 1);
+    triangulator.setTriangleList(false);
     triangulator.setExtraPoints(false);
     for (uint32_t k = 0; k < polygons; ++k) {
         offsets[k] = (uint32_t)output.size();
         const uint32_t first = starts[k];
         triangulator.run(coords.data() + (size_t)first * dim, starts[k + 1] - first, dim, holes.data() + holeStarts[k], holeStarts[k + 1] - holeStarts[k]);
-        if (mode == 1) {
+        if (mode == 1)
             appendRestart(first);
-            continue;
-        }
-        const auto &list = triangulator.triangleList();
-        const size_t begin = output.size();
-        output.resize(begin + list.size());
-        for (size_t i = 0; i < list.size(); ++i)
-            output[begin + i] = first + list[i];
+        else
+            triangulator.appendTriangles(output, first);
     }
     offsets[polygons] = (uint32_t)output.size();
     return (uint32_t)output.size();

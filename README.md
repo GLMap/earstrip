@@ -36,9 +36,11 @@ int main() {
 
 A polygon is a container of rings, the outer ring first, each a container of points. A point can be anything with
 `x` and `y` members, a `std::array` or `std::pair`, or your own type through `earstrip::point_traits`; flat
-coordinates with the vertex index where each hole starts work too, as in earcut. `Index` is the type of the indices,
-and a polygon can have as many vertices as it can count. A `Triangulator` keeps its buffers between runs, so once it
-has seen the largest polygon it allocates nothing more; `shrink()` gives the memory back.
+coordinates with the vertex index where each hole starts work too, as in earcut. A `Triangulator` keeps its buffers
+between runs. Call `shrink()` to give the memory back.
+
+To pack several polygons into one triangle list, call `t.appendTriangles(list, first)` after each run in strip mode.
+It adds `first` to each vertex index and keeps the existing entries. The resulting indices must fit in `Index`.
 
 ## JavaScript
 
@@ -67,7 +69,8 @@ When clipping stalls or a hole cannot be joined, earstrip tries a constrained De
 fills what lies inside the outer ring by the non-zero winding rule and outside every hole. Where two edges cross it
 adds a point next to the crossing: `extraPoints()` has their coordinates, and index `n + k` in the strips is point
 `k`. Polygons with more than 128 rings go there directly, because joining that many holes to the boundary takes the
-ears quadratic time.
+ears quadratic time. The constrained mesh uses 32-bit edge indices and supports up to 536,870,911 points, including
+added points, or fewer if limited by the vertex index type. Beyond that limit earstrip falls back to clipping.
 
 On the 82 zoom 13 polygons that used constrained triangulation, the average pixel error against an even-odd
 fill was 0.15% with added points, 2.76% using only input vertices and 30.73% with earcut.hpp.

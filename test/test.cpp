@@ -815,7 +815,22 @@ static void constrainedTests()
         printf("%-38s FAIL  crossing not at (5, 5)\n", "constrained: bow tie crossing");
         bad++;
     }
+    // Both endpoints of the signed 32-bit range must survive sorting, with differences widened before subtraction.
+    {
+        const double lo = INT32_MIN, hi = INT32_MAX;
+        const Poly wide{{{lo, lo + 1}, {hi - 1, hi}, {hi - 1, lo + 1}, {lo, hi}}};
+        const auto extra = expect("constrained: signed 32-bit limits", wide, earstrip::Status::Constrained, (hi - lo - 1) * (hi - lo - 1), 1);
+        if (extra != std::vector<double>{-1, 0}) {
+            printf("%-38s FAIL  crossing not at (-1, 0)\n", "constrained: wide crossing");
+            bad++;
+        }
+    }
     expect("constrained: square walked twice", Poly{{{0, 0}, {10, 0}, {10, 10}, {0, 10}, {0, 0}, {10, 0}, {10, 10}, {0, 10}}}, earstrip::Status::Constrained, 200, 0);
+    // The sweep joins adjacent triangles along an initial collinear run, in either orientation.
+    for (double y : {-6.0, 6.0}) {
+        const Poly fan{{{0, 0}, {6, y}, {3, y}, {6, 0}, {2, 0}, {1, 0}}};
+        expect(y < 0 ? "constrained: right fan" : "constrained: left fan", fan, earstrip::Status::Constrained, 30, 1);
+    }
     expect("constrained: hole outside", Poly{{{0, 0}, {10, 0}, {10, 10}, {0, 10}}, {{20, 0}, {24, 0}, {24, 4}, {20, 4}}}, earstrip::Status::Constrained, 200, 0);
     // a pentagram: its centre pentagon has winding 2 and stays filled, so the cover is the star's outline through the five
     // added crossings
@@ -856,6 +871,16 @@ static void constrainedTests()
                 area2 -= 200;
             }
         expect("constrained: 200 holes", grid, earstrip::Status::Constrained, area2, 0);
+        // Going straight to constrained strips must also clear the previous polygon's direct list.
+        earstrip::Triangulator<uint32_t> modes;
+        modes.setTriangleList(true);
+        modes.run(Poly{grid[0]});
+        bool cleared = modes.triangleList().size() == 6;
+        modes.setTriangleList(false);
+        cleared &= modes.run(grid) == earstrip::Status::Constrained && modes.triangleList().empty();
+        printf("%-38s %s\n", "constrained: switch from list", cleared ? "PASS" : "FAIL");
+        bad += !cleared;
+
         earstrip::Triangulator<uint32_t> ears;
         ears.setConstrained(false);
         const bool good = ears.run(grid) == earstrip::Status::Exact;
@@ -1225,6 +1250,19 @@ int main()
         failures += forcedFailures;
     }
 
+    // The closing edge is alone in the last block. Only its endpoint at vertex 0 brings
+    // that block into the y range of the edge from 1 to 2, which it crosses.
+    {
+        Rings bow = {{{0, 0}, {0, 10}}};
+        for (int y = 96; y <= 126; ++y)
+            bow[0].push_back({128, y});
+        earstrip::Triangulator<uint32_t> t;
+        t.setConstrained(false);
+        const bool good = t.run(bow) == earstrip::Status::Approximate && t.strips() == std::vector<uint32_t>{0, 32, 1};
+        printf("%-38s %s\n", "crossing on the last block", good ? "PASS" : "FAIL");
+        failures += !good;
+    }
+
     // Longitude and latitude: close doubles must not share hash buckets, or joining holes turns quadratic.
     {
         using P = std::array<double, 2>;
@@ -1273,6 +1311,44 @@ int main()
         b.run(std::vector<std::vector<std::pair<int, int>>>{{{0, 0}, {10, 0}, {10, 10}, {0, 10}}, {{3, 3}, {7, 3}, {7, 7}, {3, 7}}});
         const bool good = fromFlat == a.strips() && std::equal(b.strips().begin(), b.strips().end(), a.strips().begin(), a.strips().end());
         printf("%-38s %s\n", "flat input, uint16_t, pairs", good ? "PASS" : "FAIL");
+        failures += !good;
+    }
+
+    // The direct list for a triangle or quad must match the strip in both windings.
+    // Switch modes on the same instance and include a flat triangle to catch stale results.
+    {
+        earstrip::Triangulator<uint32_t> t;
+        std::vector<uint32_t> tris;
+        const std::vector<Pt> triangle = {{0, 0}, {10, 0}, {0, 10}}, flat = {{0, 0}, {1, 0}, {2, 0}};
+        bool good = true;
+        for (const auto &ring : {triangle, reversed(triangle), square, reversed(square), flat}) {
+            t.setTriangleList(false);
+            good &= t.run(Rings{ring}) == earstrip::Status::Exact && t.triangleList().empty();
+            t.triangles(tris);
+            t.setTriangleList(true);
+            good &= t.run(Rings{ring}) == earstrip::Status::Exact && t.triangleList() == tris && t.strips().empty() && t.stripEnds().empty() &&
+                    t.stripClockwise().empty();
+        }
+        printf("%-38s %s\n", "small ring list in both windings", good ? "PASS" : "FAIL");
+        failures += !good;
+    }
+
+    // Append several strips to a nonempty index buffer, including an empty run between polygons.
+    {
+        earstrip::Triangulator<uint16_t> t;
+        std::vector<uint16_t> actual = {0, 1, 2}, expected = actual, tris;
+        uint16_t first = 3;
+        for (const Rings &poly : {Rings{reversed(square)}, Rings{}, Rings{square, {{3, 3}, {7, 3}, {7, 7}, {3, 7}}}}) {
+            t.run(poly);
+            t.triangles(tris);
+            t.appendTriangles(actual, first);
+            for (uint16_t i : tris)
+                expected.push_back(first + i);
+            for (const auto &ring : poly)
+                first += ring.size();
+        }
+        const bool good = actual == expected && actual.size() == 3 + 6 + 24;
+        printf("%-38s %s\n", "append triangles with base vertex", good ? "PASS" : "FAIL");
         failures += !good;
     }
 
