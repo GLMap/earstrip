@@ -12,6 +12,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct Pt {
@@ -790,8 +791,9 @@ static void constrainedTests()
     using P = std::array<double, 2>;
     using Poly = std::vector<std::vector<P>>;
     int bad = 0;
+    earstrip::Triangulator<uint32_t> reusable;
     auto expect = [&](const char *name, const Poly &poly, earstrip::Status status, double area2, size_t extra, double tolerance = 0) {
-        earstrip::Triangulator<uint32_t> t;
+        auto &t = reusable;
         const auto s = t.run(poly);
         std::vector<P> points;
         for (const auto &r : poly)
@@ -870,6 +872,14 @@ static void constrainedTests()
                 grid.push_back({{x, y}, {x, y + 10}, {x + 10, y + 10}, {x + 10, y}});
                 area2 -= 200;
             }
+        // A winding of 256 would wrap to zero in either byte. Exercise both signs
+        // on opposite half-edges, then reuse the mesh with ordinary winding.
+        Poly wrapped = grid;
+        for (int i = 1; i < 256; ++i) {
+            wrapped[0].insert(wrapped[0].end(), grid[0].begin(), grid[0].end());
+            wrapped.push_back(grid.back());
+        }
+        expect("constrained: high winding", wrapped, earstrip::Status::Constrained, area2, 0);
         expect("constrained: 200 holes", grid, earstrip::Status::Constrained, area2, 0);
         // Going straight to constrained strips must also clear the previous polygon's direct list.
         earstrip::Triangulator<uint32_t> modes;
@@ -927,6 +937,21 @@ static void constrainedTests()
         for (uint32_t i : t.strips())
             good &= i < 4;
         printf("%-38s %s\n", "constrained: no added points allowed", good ? "PASS" : "FAIL");
+        bad += !good;
+    }
+    // Rejecting a constrained cover must leave the ears' partial result intact.
+    {
+        const Poly poly{{{0, 0}, {10, 10}, {10, 0}, {0, 10}}};
+        earstrip::Triangulator<uint32_t> t, ears;
+        t.setForcedCuts(false);
+        ears.setForcedCuts(false);
+        ears.setConstrained(false);
+        bool good = t.run(poly) == earstrip::Status::Constrained;
+        t.setExtraPoints(false);
+        good &= t.run(poly) == earstrip::Status::Refused && ears.run(poly) == earstrip::Status::Refused &&
+                t.extraPoints().empty() && !t.strips().empty() && t.strips() == ears.strips() &&
+                t.stripEnds() == ears.stripEnds() && t.stripClockwise() == ears.stripClockwise();
+        printf("%-38s %s\n", "constrained: retain partial strips", good ? "PASS" : "FAIL");
         bad += !good;
     }
     // Without extra points the last forced cut can be a clockwise triangle.
@@ -988,6 +1013,28 @@ static void constrainedTests()
         bool good = t.strips().empty() && t.stripEnds().empty();
         good &= t.run(grid) == earstrip::Status::Exact && t.strips() == before;
         printf("%-38s %s\n", "shrink keeps the settings", good ? "PASS" : "FAIL");
+        bad += !good;
+
+        // Copies must not borrow the source's workspace. Moved-from objects must be
+        // usable after the recipient releases the block, even for a smaller polygon.
+        const Poly small{{{0, 0}, {8, 0}, {8, 8}, {4, 3}, {0, 8}}};
+        earstrip::Triangulator<uint32_t> copied(t), assigned;
+        assigned.run(small);
+        const auto smallResult = assigned.strips();
+        assigned = t;
+        t.shrink();
+        good = copied.strips() == before && assigned.strips() == before;
+        good &= copied.run(grid) == earstrip::Status::Exact && copied.strips() == before;
+        good &= assigned.run(grid) == earstrip::Status::Exact && assigned.strips() == before;
+        earstrip::Triangulator<uint32_t> moved(std::move(copied));
+        t = std::move(assigned);
+        good &= moved.run(grid) == earstrip::Status::Exact && moved.strips() == before;
+        good &= t.run(grid) == earstrip::Status::Exact && t.strips() == before;
+        moved.shrink();
+        t.shrink();
+        good &= copied.run(small) == earstrip::Status::Exact && copied.strips() == smallResult;
+        good &= assigned.run(small) == earstrip::Status::Exact && assigned.strips() == smallResult;
+        printf("%-38s %s\n", "copy, move and reuse workspace", good ? "PASS" : "FAIL");
         bad += !good;
     }
     failures += bad;

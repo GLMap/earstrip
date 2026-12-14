@@ -12,7 +12,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <memory>
+#include <new>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -354,18 +357,33 @@ template <class Index> class Constrained {
         double x, y;
     };
 
-    std::vector<Point> _input; // ring points as given
+    // Each input point becomes a sort key, then contributes at most one segment.
+    // The three passes use trivial types and finish reading a member before replacing it.
+    union Item {
+        Point input;
+        SortItem vertex;
+        Segment edge;
+    };
+
+    // INT8_MIN in outer marks a full-width entry at the same slot. Allocate it
+    // by page so a single high winding doesn't need a second array for the whole mesh.
+    struct SmallWind {
+        int8_t outer, holes;
+    };
+    static constexpr uint32_t WindPage = 128;
+
+    std::vector<Item> _items;
+    std::vector<Point> _input; // original coordinates only when comparing two covers
     std::vector<uint32_t> _ringEnds;
-    std::vector<SortItem> _sorted;
     std::vector<Vertex> _vertices;     // distinct input points in sweep order, then added points
     std::vector<Index> _outIndex;      // index of each vertex in the result
     std::vector<uint32_t> _vertexEdge; // a half-edge leaving each vertex
-    std::vector<uint32_t> _hullNext, _hullPrev, _hullEdge; // _hullNext maps input points to vertices until the sweep
     // Slots 4*t .. 4*t+2 are the directed edges of triangle t, with t on their left.
-    // Slot 4*t+3 holds the triangle's fill state in _twin and its winding in _wind.
+    // Slot 4*t+3 stores hull links during the sweep, then the fill stack link,
+    // state and winding of t in _org, _twin and _wind respectively.
     std::vector<uint32_t> _org, _twin;
-    std::vector<Wind> _wind;
-    std::vector<Segment> _segments;
+    std::vector<SmallWind> _wind;
+    std::vector<std::vector<Wind>> _overflow;
     std::vector<Pending> _pending;
     std::vector<std::pair<uint32_t, uint32_t>> _crossed;
     std::vector<uint32_t> _stack;
@@ -385,7 +403,7 @@ template <class Index> class Constrained {
     bool _exactCircle = false; // in-circle fits 64 bits
     bool _smallArea = false;   // ring areas fit 64 bits
     bool _integral = false;    // every coordinate is an integer of 32 bits: no rounding to the grid
-    bool _failed = false;      // a limit was hit; the strips are empty
+    bool _failed = false;      // a limit was hit during segment insertion
 
     // ---------- fill rule ----------
 
@@ -402,7 +420,7 @@ template <class Index> class Constrained {
 
 public:
     // Copies the rings. False if a vertex or half-edge index could overflow.
-    template <class Rings> bool load(const Rings &rings)
+    template <class Rings> bool load(const Rings &rings, bool compare)
     {
         const uint32_t ringCount = (uint32_t)rings.count();
         uint64_t total = 0;
@@ -412,7 +430,9 @@ public:
         _ringEnds.clear();
         if (total > MaxPoints)
             return false;
-        if (_input.size() < total)
+        if (_items.size() < total)
+            _items.resize(total);
+        if (compare)
             _input.resize(total);
         _ringEnds.resize(ringCount);
         uint32_t used = 0;
@@ -422,7 +442,10 @@ public:
             for (uint32_t i = 0; i < size; ++i) {
                 const double x = rings.x(r, i), y = rings.y(r, i);
                 _integral = _integral && integer(x) && integer(y);
-                _input[used++] = {x, y};
+                _items[used].input = {x, y};
+                if (compare)
+                    _input[used] = {x, y};
+                used++;
             }
             _ringEnds[r] = used;
         }
@@ -433,9 +456,6 @@ public:
     // Triangulates the loaded rings; false when a limit was hit.
     EARSTRIP_RARE bool build()
     {
-        _strips.clear();
-        _stripEnds.clear();
-        _stripCW.clear();
         _extraCount = 0;
         _vertexCount = _inputVertices = 0;
         _triangleCount = 0;
@@ -443,12 +463,14 @@ public:
         if (_pointCount < 3)
             return true;
         sortVertices(toGrid());
-        if (_vertexCount < 3 || !collectSegments() || !sweep())
+        const uint32_t segments = _vertexCount >= 3 ? collectSegments() : 0;
+        if (!segments || !sweep())
             return true;
         _work = 0;
-        _workLimit = 16 * ((uint64_t)_segments.size() + _vertexCount) + (1 << 16);
+        _workLimit = 16 * ((uint64_t)segments + _vertexCount) + (1 << 16);
         _pending.clear();
-        for (const Segment &s : _segments) {
+        for (uint32_t i = 0; i < segments; ++i) {
+            const Segment &s = _items[i].edge;
             insertSegment({(uint32_t)(s.key >> 32), (uint32_t)s.key, s.wind});
             while (!_pending.empty()) {
                 const Pending part = _pending.back();
@@ -460,8 +482,17 @@ public:
                 return false;
             }
         }
-        fillStrips();
         return true;
+    }
+
+    // Only emit strips after the caller has accepted any added vertices.
+    void makeStrips()
+    {
+        _strips.clear();
+        _stripEnds.clear();
+        _stripCW.clear();
+        if (_triangleCount)
+            fillStrips();
     }
 
     std::vector<Index> &strips() { return _strips; }
@@ -542,33 +573,33 @@ private:
     GridBounds toGrid()
     {
         const uint32_t n = _pointCount;
-        if (_sorted.size() < n)
-            _sorted.resize(n);
-        SortItem *items = _sorted.data();
+        Item *items = _items.data();
         if (!_integral) {
-            double minX = _input[0].x, minY = _input[0].y, maxX = minX, maxY = minY;
+            double minX = items[0].input.x, minY = items[0].input.y, maxX = minX, maxY = minY;
             for (uint32_t i = 1; i < n; ++i) {
-                minX = std::min(minX, _input[i].x);
-                maxX = std::max(maxX, _input[i].x);
-                minY = std::min(minY, _input[i].y);
-                maxY = std::max(maxY, _input[i].y);
+                minX = std::min(minX, items[i].input.x);
+                maxX = std::max(maxX, items[i].input.x);
+                minY = std::min(minY, items[i].input.y);
+                maxY = std::max(maxY, items[i].input.y);
             }
             const double span = std::max(maxX - minX, maxY - minY);
             _scale = span > 0 && std::isfinite(span) ? GridSize / span : 1;
             _originX = minX;
             _originY = minY;
             auto grid = [](double v) { return std::isfinite(v) ? (int32_t)std::llround(std::clamp(v, 0.0, GridSize)) : 0; };
-            for (uint32_t i = 0; i < n; ++i)
-                items[i] = {grid((_input[i].x - minX) * _scale), grid((_input[i].y - minY) * _scale), i};
+            for (uint32_t i = 0; i < n; ++i) {
+                const Point p = items[i].input;
+                items[i].vertex = {grid((p.x - minX) * _scale), grid((p.y - minY) * _scale), i};
+            }
             _wide = false;
             _exactCircle = false;
             _smallArea = false;
             return {0, 0, (int64_t)GridSize};
         } else {
-            int64_t minX = (int64_t)_input[0].x, minY = (int64_t)_input[0].y, maxX = minX, maxY = minY;
+            int64_t minX = (int64_t)items[0].input.x, minY = (int64_t)items[0].input.y, maxX = minX, maxY = minY;
             for (uint32_t i = 0; i < n; ++i) {
-                const int64_t x = (int64_t)_input[i].x, y = (int64_t)_input[i].y;
-                items[i] = {(int32_t)x, (int32_t)y, i};
+                const int64_t x = (int64_t)items[i].input.x, y = (int64_t)items[i].input.y;
+                items[i].vertex = {(int32_t)x, (int32_t)y, i};
                 minX = std::min(minX, x);
                 maxX = std::max(maxX, x);
                 minY = std::min(minY, y);
@@ -582,8 +613,8 @@ private:
         }
     }
 
-    // Before the sweep, _twin has room for eight counters per input point and both edge maps can hold a
-    // permutation. Two stable counting passes preserve the input order of ties, including repeated points.
+    // Before the sweep _twin holds counters, _org and _vertexEdge hold permutations.
+    // The two stable counting passes preserve the input order of ties, including repeated points.
     template <class T, class First, class Second, class Less>
     void sortPairs(T *items, uint32_t n, uint64_t range, First first, Second second, Less less)
     {
@@ -614,7 +645,7 @@ private:
                 dst[--ends[key(items[j])]] = j;
             }
         };
-        uint32_t *temp = _hullEdge.data(), *order = _vertexEdge.data();
+        uint32_t *temp = _org.data(), *order = _vertexEdge.data();
         pass(second, nullptr, temp);
         pass(first, temp, order);
 
@@ -639,20 +670,25 @@ private:
     void sortVertices(GridBounds bounds)
     {
         const uint32_t n = _pointCount;
-        SortItem *items = _sorted.data();
+        Item *items = _items.data();
         reserveVertices(n);
-        auto less = [](const SortItem &a, const SortItem &b) { return a.x != b.x ? a.x < b.x : a.y != b.y ? a.y < b.y : a.index < b.index; };
-        sortPairs(items, n, bounds.span + 1, [&](const SortItem &v) { return v.x - bounds.minX; }, [&](const SortItem &v) { return v.y - bounds.minY; }, less);
-        uint32_t *vertexOf = _hullNext.data();
+        auto less = [](const Item &a, const Item &b) {
+            const SortItem &p = a.vertex, &q = b.vertex;
+            return p.x != q.x ? p.x < q.x : p.y != q.y ? p.y < q.y : p.index < q.index;
+        };
+        sortPairs(items, n, bounds.span + 1, [&](const Item &v) { return v.vertex.x - bounds.minX; }, [&](const Item &v) { return v.vertex.y - bounds.minY; }, less);
+        // This map is consumed before the segment sort reuses _org.
+        uint32_t *vertexOf = _org.data();
         uint32_t count = 0;
         for (uint32_t i = 0; i < n;) {
+            const SortItem &p = items[i].vertex;
             uint32_t j = i;
-            while (j + 1 < n && items[j + 1].x == items[i].x && items[j + 1].y == items[i].y)
+            while (j + 1 < n && items[j + 1].vertex.x == p.x && items[j + 1].vertex.y == p.y)
                 j++;
-            _vertices[count] = {items[i].x, items[i].y};
-            _outIndex[count] = (Index)items[j].index;
+            _vertices[count] = {p.x, p.y};
+            _outIndex[count] = (Index)items[j].vertex.index;
             for (uint32_t k = i; k <= j; ++k)
-                vertexOf[items[k].index] = count;
+                vertexOf[items[k].vertex.index] = count;
             count++;
             i = j + 1;
         }
@@ -667,9 +703,6 @@ private:
             _vertices.resize(size);
             _outIndex.resize(size);
             _vertexEdge.resize(size);
-            _hullNext.resize(size);
-            _hullPrev.resize(size);
-            _hullEdge.resize(size);
         }
         if (_org.size() < 8 * (size_t)count) {
             const size_t size = std::max<size_t>(8 * (size_t)count, 2 * _org.size());
@@ -680,12 +713,12 @@ private:
     }
 
     // Ring edges as segments between vertices with their net winding: ring 0 turned counterclockwise, holes clockwise,
-    // a flat ring as given. Equal segments are merged; false when none is left.
-    bool collectSegments()
+    // a flat ring as given. Returns the number of segments left after merging equal ones.
+    uint32_t collectSegments()
     {
-        _segments.clear();
-        _segments.reserve(_input.capacity()); // one per input point at most, regardless of added crossings
-        const uint32_t *vertexOf = _hullNext.data();
+        Item *items = _items.data();
+        uint32_t n = 0;
+        const uint32_t *vertexOf = _org.data();
         uint32_t begin = 0;
         for (uint32_t r = 0; r < _ringEnds.size(); ++r) {
             const uint32_t end = _ringEnds[r];
@@ -698,27 +731,24 @@ private:
                         continue;
                     const int32_t s = a < b ? sign : -sign;
                     const uint64_t key = a < b ? (uint64_t)a << 32 | b : (uint64_t)b << 32 | a;
-                    _segments.push_back({key, r == 0 ? Wind{s, 0} : Wind{0, s}});
+                    items[n++].edge = {key, r == 0 ? Wind{s, 0} : Wind{0, s}};
                 }
             }
             begin = end;
         }
-        Segment *s = _segments.data();
-        const uint32_t n = (uint32_t)_segments.size();
-        sortPairs(s, n, _vertexCount, [](const Segment &v) { return v.key >> 32; }, [](const Segment &v) { return (uint32_t)v.key; },
-                  [](const Segment &a, const Segment &b) { return a.key < b.key; });
+        sortPairs(items, n, _vertexCount, [](const Item &v) { return v.edge.key >> 32; }, [](const Item &v) { return (uint32_t)v.edge.key; },
+                  [](const Item &a, const Item &b) { return a.edge.key < b.edge.key; });
         uint32_t kept = 0;
         for (uint32_t i = 0; i < n;) {
-            Segment merged = s[i];
+            Segment merged = items[i].edge;
             uint32_t j = i + 1;
-            for (; j < n && s[j].key == merged.key; ++j)
-                merged.wind = merged.wind + s[j].wind;
+            for (; j < n && items[j].edge.key == merged.key; ++j)
+                merged.wind = merged.wind + items[j].edge.wind;
             if (significant(merged.wind))
-                s[kept++] = merged;
+                items[kept++].edge = merged;
             i = j;
         }
-        _segments.resize(kept);
-        return kept > 0;
+        return kept;
     }
 
     // Sign of the area of the ring of input points [begin, end) on the vertices. Exact.
@@ -847,6 +877,42 @@ private:
     static uint32_t nextEdge(uint32_t e) { return (e & 3) == 2 ? e - 2 : e + 1; }
     static uint32_t prevEdge(uint32_t e) { return (e & 3) == 0 ? e + 2 : e - 1; }
 
+    static uint32_t spare(uint32_t t) { return 4 * t + 3; }
+
+    // The mesh reserves two triangles per vertex, hence two spare origin slots
+    // per vertex even when the hull contains more vertices than there are triangles.
+    uint32_t &hullNext(uint32_t v) { return _org[spare(2 * v)]; }
+    uint32_t &hullPrev(uint32_t v) { return _org[spare(2 * v + 1)]; }
+    uint32_t &hullEdge(uint32_t v) { return _twin[spare(v)]; }
+
+    EARSTRIP_INLINE Wind wind(uint32_t e) const
+    {
+        const SmallWind v = _wind[e];
+        return v.outer == INT8_MIN ? _overflow[e / WindPage][e % WindPage] : Wind{v.outer, v.holes};
+    }
+
+    EARSTRIP_INLINE void setWind(uint32_t e, Wind w)
+    {
+        if (w.outer >= -INT8_MAX && w.outer <= INT8_MAX && w.holes >= -INT8_MAX && w.holes <= INT8_MAX)
+            _wind[e] = {(int8_t)w.outer, (int8_t)w.holes};
+        else
+            setOverflow(e, w);
+    }
+
+    EARSTRIP_RARE void setOverflow(uint32_t e, Wind w)
+    {
+        const uint32_t page = e / WindPage;
+        if (_overflow.size() <= page)
+            _overflow.resize(page + 1);
+        if (_overflow[page].empty())
+            _overflow[page].resize(WindPage);
+        _overflow[page][e % WindPage] = w;
+        _wind[e] = {INT8_MIN, 0};
+    }
+
+    // The overflow marker is nonzero, so testing for a constraint needs no lookup.
+    bool constrainedEdge(uint32_t e) const { return _wind[e].outer != 0 || _wind[e].holes != 0; }
+
     uint32_t newTriangle(uint32_t a, uint32_t b, uint32_t c)
     {
         const uint32_t e = 4 * _triangleCount++;
@@ -854,8 +920,7 @@ private:
         _org[e + 1] = b;
         _org[e + 2] = c;
         _twin[e] = _twin[e + 1] = _twin[e + 2] = None;
-        _twin[e + 3] = Unseen;
-        _wind[e] = _wind[e + 1] = _wind[e + 2] = Wind{0, 0};
+        _wind[e] = _wind[e + 1] = _wind[e + 2] = SmallWind{0, 0};
         return e;
     }
 
@@ -870,9 +935,10 @@ private:
     {
         if (_org[e] != from)
             w = -w;
-        _wind[e] = _wind[e] + w;
+        w = wind(e) + w;
+        setWind(e, w);
         if (_twin[e] != None)
-            _wind[_twin[e]] = -_wind[e];
+            setWind(_twin[e], -w);
     }
 
     // Calls f with the half-edges leaving v until it returns true; returns that half-edge or None.
@@ -963,14 +1029,15 @@ private:
         link(e1, f1);
         // All winding numbers stay zero until the first segment is inserted.
         if constexpr (!Sweep) {
-            _wind[e] = _wind[f1];
-            _wind[f] = _wind[e1];
-            _wind[e1] = _wind[f1] = Wind{0, 0};
+            setWind(e, wind(f1));
+            setWind(f, wind(e1));
+            _wind[e1] = _wind[f1] = SmallWind{0, 0};
+        } else {
+            if (tf == None)
+                hullEdge(a) = e;
+            if (te == None)
+                hullEdge(b) = f;
         }
-        if (tf == None)
-            _hullEdge[a] = e;
-        if (te == None)
-            _hullEdge[b] = f;
         _vertexEdge[a] = e;
         _vertexEdge[b] = f;
         _vertexEdge[c] = e2;
@@ -987,7 +1054,7 @@ private:
             _stack.pop_back();
             while (true) {
                 const uint32_t f = _twin[e];
-                if (f == None || (!Sweep && significant(_wind[e])) || !inCircle(_org[e], _org[f], apex, _org[prevEdge(f)]))
+                if (f == None || (!Sweep && constrainedEdge(e)) || !inCircle(_org[e], _org[f], apex, _org[prevEdge(f)]))
                     break;
                 flip<Sweep>(e);
                 if (++flips > 64 * _triangleCount + 1024) { // guard against a bad float predicate
@@ -1043,24 +1110,24 @@ private:
 
     void setHull(uint32_t from, uint32_t to, uint32_t e)
     {
-        _hullNext[from] = to;
-        _hullPrev[to] = from;
-        _hullEdge[from] = e;
+        hullNext(from) = to;
+        hullPrev(to) = from;
+        hullEdge(from) = e;
     }
 
     // Joins vertex q to the hull edges it sees, starting next to the previous vertex p.
     void addRight(uint32_t q, uint32_t p)
     {
         uint32_t lo = p, hi = p;
-        while (orient(_hullPrev[lo], lo, q) < 0)
-            lo = _hullPrev[lo];
-        while (orient(hi, _hullNext[hi], q) < 0)
-            hi = _hullNext[hi];
+        while (orient(hullPrev(lo), lo, q) < 0)
+            lo = hullPrev(lo);
+        while (orient(hi, hullNext(hi), q) < 0)
+            hi = hullNext(hi);
         uint32_t prev = None;
         for (uint32_t u = lo; u != hi;) {
-            const uint32_t w = _hullNext[u];
+            const uint32_t w = hullNext(u);
             const uint32_t e = newTriangle(w, u, q);
-            link(e, _hullEdge[u]);
+            link(e, hullEdge(u));
             link(e + 1, prev);
             if (prev == None)
                 setHull(lo, q, e + 1);
@@ -1145,7 +1212,7 @@ private:
             return WalkEnd::Failed;
         // h runs from the right of a -> b to its left; a straight walk crosses each triangle once
         for (uint32_t step = 0; step <= _triangleCount; ++step) {
-            if (significant(_wind[h])) {
+            if (constrainedEdge(h)) {
                 hit = h;
                 return WalkEnd::Crossing;
             }
@@ -1201,10 +1268,10 @@ private:
             return;
         }
         const uint32_t r = _org[h], l = _org[nextEdge(h)];
-        const Wind w = _wind[h];
-        _wind[h] = Wind{0, 0};
+        const Wind w = wind(h);
+        setWind(h, Wind{0, 0});
         if (_twin[h] != None)
-            _wind[_twin[h]] = Wind{0, 0};
+            setWind(_twin[h], Wind{0, 0});
         const uint32_t x = insertPoint(crossing(s.a, s.b, r, l), r);
         if (x == None) {
             fail();
@@ -1374,16 +1441,16 @@ private:
         const uint32_t e0 = 4 * t, e1 = e0 + 1, e2 = e0 + 2;
         const uint32_t a = _org[e0], b = _org[e1], c = _org[e2];
         const uint32_t t1 = _twin[e1], t2 = _twin[e2];
-        const Wind w1 = _wind[e1], w2 = _wind[e2];
+        const Wind w1 = wind(e1), w2 = wind(e2);
         const uint32_t g = newTriangle(b, c, x), k = newTriangle(c, a, x);
         _org[e2] = x;
         _twin[e1] = _twin[e2] = None;
-        _wind[e1] = _wind[e2] = Wind{0, 0};
+        _wind[e1] = _wind[e2] = SmallWind{0, 0};
         // t: a -> b -> x, g: b -> c -> x, k: c -> a -> x
         link(g, t1);
-        _wind[g] = w1;
+        setWind(g, w1);
         link(k, t2);
-        _wind[k] = w2;
+        setWind(k, w2);
         link(e1, g + 2);
         link(g + 1, k + 2);
         link(k + 1, e2);
@@ -1402,15 +1469,15 @@ private:
         const uint32_t h1 = nextEdge(h), h2 = prevEdge(h), f = _twin[h];
         const uint32_t a = _org[h], b = _org[h1], c = _org[h2];
         const uint32_t th1 = _twin[h1];
-        const Wind wh1 = _wind[h1], w = _wind[h];
+        const Wind wh1 = wind(h1), w = wind(h);
         // h's triangle becomes a -> x -> c, a new one x -> b -> c
         const uint32_t g = newTriangle(x, b, c);
         _org[h1] = x;
         link(g + 1, th1);
-        _wind[g + 1] = wh1;
+        setWind(g + 1, wh1);
         link(h1, g + 2);
-        _wind[h1] = Wind{0, 0};
-        _wind[g] = w;
+        setWind(h1, Wind{0, 0});
+        setWind(g, w);
         _vertexEdge[a] = h;
         _vertexEdge[b] = g + 1;
         _vertexEdge[c] = h2;
@@ -1426,14 +1493,14 @@ private:
         const uint32_t f1 = nextEdge(f), f2 = prevEdge(f);
         const uint32_t d = _org[f2];
         const uint32_t tf1 = _twin[f1];
-        const Wind wf1 = _wind[f1];
+        const Wind wf1 = wind(f1);
         const uint32_t k = newTriangle(x, a, d);
         _org[f1] = x;
         link(k + 1, tf1);
-        _wind[k + 1] = wf1;
+        setWind(k + 1, wf1);
         link(f1, k + 2);
-        _wind[f1] = Wind{0, 0};
-        _wind[k] = -w;
+        setWind(f1, Wind{0, 0});
+        setWind(k, -w);
         link(h, k);
         link(g, f);
         _vertexEdge[d] = f2;
@@ -1460,7 +1527,7 @@ private:
             const uint32_t u = _org[edge], w = _org[nextEdge(edge)];
             const uint32_t g = newTriangle(w, u, x);
             link(g, edge);
-            _wind[g] = -_wind[edge];
+            setWind(g, -wind(edge));
             link(g + 1, prev);
             prev = g + 2;
             _vertexEdge[u] = g + 1;
@@ -1471,13 +1538,14 @@ private:
 
     // ---------- fill and strips ----------
 
-    static uint32_t fillSlot(uint32_t t) { return 4 * t + 3; }
-
     // Winding numbers of the triangles from the outside in, and the kept ones as strips in the same pass: where the flood
     // finds a kept triangle in no strip yet, a strip starts there and follows its zig-zag both ways.
     void fillStrips()
     {
         const uint32_t triangles = _triangleCount;
+        // The hull is no longer needed. Each queued triangle stores the previous top in its spare origin slot.
+        for (uint32_t t = 0; t < triangles; ++t)
+            _twin[spare(t)] = Unseen;
         uint32_t start = None;
         for (uint32_t e = 0; e < 4 * triangles; ++e) {
             if ((e & 3) != 3 && _twin[e] == None) {
@@ -1488,52 +1556,54 @@ private:
         if (start == None)
             return;
         const uint32_t first = start / 4;
-        _wind[fillSlot(first)] = _wind[start];
-        _twin[fillSlot(first)] = keep(_wind[start]) ? Open : Outside;
-        _stack.clear();
-        _stack.push_back(first);
-        while (!_stack.empty()) {
-            const uint32_t t = _stack.back();
-            _stack.pop_back();
-            if (_twin[fillSlot(t)] == Used)
+        const Wind initial = wind(start);
+        setWind(spare(first), initial);
+        _twin[spare(first)] = keep(initial) ? Open : Outside;
+        uint32_t top = first;
+        _org[spare(first)] = None;
+        while (top != None) {
+            const uint32_t t = top;
+            top = _org[spare(t)];
+            if (_twin[spare(t)] == Used)
                 continue; // already explored while growing a strip
-            explore(t);
+            explore(t, top);
             if (open(t))
-                walkStrip(t);
+                walkStrip(t, top);
         }
     }
 
     // A kept triangle whose winding is known and that is in no strip yet.
-    bool open(uint32_t t) const { return _twin[fillSlot(t)] == Open; }
+    bool open(uint32_t t) const { return _twin[spare(t)] == Open; }
 
     // Gives the unseen neighbors of t their winding and queues them.
-    EARSTRIP_INLINE void explore(uint32_t t)
+    EARSTRIP_INLINE void explore(uint32_t t, uint32_t &top)
     {
-        const Wind w = _wind[fillSlot(t)];
+        const Wind w = wind(spare(t));
         for (uint32_t e = 4 * t; e < 4 * t + 3; ++e) {
             const uint32_t f = _twin[e];
             if (f == None) {
-                assert(sameForRule(w, _wind[e]));
+                assert(sameForRule(w, wind(e)));
                 continue;
             }
             const uint32_t n = f / 4;
-            // Twins have opposite windings. Read all three from this triangle.
-            assert(sameForRule(_wind[f], -_wind[e]));
-            const Wind nw = w - _wind[e];
-            if (_twin[fillSlot(n)] != Unseen) {
-                assert(sameForRule(_wind[fillSlot(n)], nw));
+            // Twins have opposite windings. Crossing back checks that the two
+            // directions agree, including for triangles reached along another path.
+            const Wind nw = w - wind(e);
+            if (_twin[spare(n)] != Unseen) {
+                assert(sameForRule(wind(spare(n)), nw));
                 continue;
             }
-            _twin[fillSlot(n)] = keep(nw) ? Open : Outside;
-            _wind[fillSlot(n)] = nw;
-            _stack.push_back(n);
+            _twin[spare(n)] = keep(nw) ? Open : Outside;
+            setWind(spare(n), nw);
+            _org[spare(n)] = top;
+            top = n;
         }
     }
 
     // A strip through triangle t. It leaves t forwards through one edge and backwards through the edge before it, so with
     // two open neighbors it takes the pair of edges that leads to both. Then it goes on forwards through the edge of its
     // last two vertices and backwards through the edge of its first two while the triangle behind is open.
-    void walkStrip(uint32_t t)
+    void walkStrip(uint32_t t, uint32_t &top)
     {
         bool on[3];
         for (uint32_t i = 0; i < 3; ++i)
@@ -1550,15 +1620,15 @@ private:
         const uint32_t exit = 4 * t + k;
         // r, p, q runs counterclockwise and leaves forwards through p -> q, backwards through r -> p
         const uint32_t p = _org[exit], q = _org[nextEdge(exit)], r = _org[prevEdge(exit)];
-        _twin[fillSlot(t)] = Used;
+        _twin[spare(t)] = Used;
         _run.clear();
         for (uint32_t e = prevEdge(exit), front = r;;) {
             const uint32_t f = _twin[e];
             if (f == None || !open(f / 4))
                 break;
             const uint32_t n = f / 4, z = _org[prevEdge(f)];
-            _twin[fillSlot(n)] = Used;
-            explore(n);
+            _twin[spare(n)] = Used;
+            explore(n, top);
             _run.push_back(z);
             // the first two strip vertices are now z and front: the edge of n between them
             e = _org[nextEdge(f)] == front ? nextEdge(f) : prevEdge(f);
@@ -1574,8 +1644,8 @@ private:
             if (f == None || !open(f / 4))
                 break;
             const uint32_t n = f / 4, z = _org[prevEdge(f)];
-            _twin[fillSlot(n)] = Used;
-            explore(n);
+            _twin[spare(n)] = Used;
+            explore(n, top);
             put(z);
             // the last two strip vertices are now last and z: the edge of n between them
             e = _org[f] == last ? prevEdge(f) : nextEdge(f);
@@ -1707,7 +1777,61 @@ private:
         bool misses(double lo, double hi, double x) const { return hi < minY || lo > maxY || x > maxX; }
     };
 
-    std::vector<Node> _nodes;
+    // These five arrays grow together and are rebuilt from the input on every run.
+    struct Workspace {
+        std::unique_ptr<std::byte[]> storage;
+        size_t capacity = 0;
+        Node *nodes = nullptr;
+        double *x = nullptr, *y = nullptr; // blocker coordinates, scanned independently of the nodes
+        uint32_t *items = nullptr;         // node of each blocker
+        uint32_t *slot = nullptr;          // chain of equal positions while joining rings, then node to blocker
+
+        // Copying a triangulator copies its results, leaving the destination's scratch space alone.
+        // A move transfers the storage and its views. A moved-from workspace has no usable slots.
+        Workspace() = default;
+        Workspace(const Workspace &) noexcept {}
+        Workspace &operator=(const Workspace &) noexcept { return *this; }
+        Workspace(Workspace &&) noexcept = default;
+        Workspace &operator=(Workspace &&) noexcept = default;
+
+        size_t size() const { return storage ? capacity : 0; }
+
+        void grow(uint64_t required)
+        {
+            constexpr size_t stride = sizeof(Node) + 2 * sizeof(double) + 2 * sizeof(uint32_t);
+            constexpr size_t limit = std::min<size_t>(UINT32_MAX, (std::numeric_limits<size_t>::max() - 8 * sizeof(double)) / stride);
+            if (required > limit) {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+                throw std::bad_array_new_length();
+#else
+                std::terminate();
+#endif
+            }
+            const size_t n = std::max((size_t)required, std::min(limit, size() + size() / 5));
+            // An ear test can read three values past the last blocker. Keep the two rows
+            // an even number of doubles apart and initialize all lanes the SIMD loads can see.
+            const size_t row = (n + 4) & ~size_t(1);
+            const size_t bytes = n * stride + 2 * (row - n) * sizeof(double);
+
+            // Node contains both double and uint32_t. Following its array with the two
+            // rows of doubles leaves both subsequent arrays naturally aligned.
+            static_assert(std::is_trivially_default_constructible<Node>::value && std::is_trivially_destructible<Node>::value,
+                          "Scratch nodes must have trivial construction and destruction");
+            static_assert(2 * sizeof(double) % alignof(uint32_t) == 0, "Misaligned blocker indices");
+            storage.reset(); // release the old block before allocating the larger one
+            storage.reset(new std::byte[bytes]);
+            std::byte *p = storage.get();
+            nodes = ::new (p) Node[n];
+            p += n * sizeof(Node);
+            x = ::new (p) double[2 * row]();
+            y = x + row;
+            p += 2 * row * sizeof(double);
+            items = ::new (p) uint32_t[2 * n];
+            slot = items + n;
+            capacity = n;
+        }
+    } _work;
+
     std::vector<Index> _strips;
     std::vector<uint32_t> _stripEnds;
     std::vector<uint8_t> _stripCW; // first triangle of the strip runs clockwise
@@ -1717,15 +1841,10 @@ private:
     std::vector<uint8_t> _merged;   // ring is part of the boundary
     std::vector<uint32_t> _order;   // holes by decreasing rightmost x
     std::vector<uint32_t> _queue;   // merged node ranges to look for touching holes
-    std::vector<uint32_t> _cycle;   // walking order during a split, scratch for sorting blockers during clipping
+    std::vector<uint32_t> _scratch; // touch hash during joining, walking order during splitting, blockers during indexing
     std::vector<uint32_t> _loops;   // start node and length of loops still to clip
-    std::vector<uint32_t> _hash;
-    // Blockers by bucket, their positions apart from their nodes so that an ear test reads coordinates alone; a single
-    // bucket stays compact, otherwise gone ones get x = inf
-    std::vector<double> _itemX, _itemY;
-    std::vector<uint32_t> _itemNode;
+    // A single bucket stays compact. In multiple buckets removed blockers get x = inf.
     std::vector<uint32_t> _bucketStart; // first item of each bucket
-    std::vector<uint32_t> _slot;        // next node at the same position while joining rings, then each node's blocker slot
     std::vector<Block> _blocks;
     double _bucketOrigin = 0, _bucketScale = 0;
     uint32_t _buckets = 1;
@@ -1825,16 +1944,23 @@ private:
     // points that are not allowed or, with compare, covers an area no closer to the rings' than the ears.
     template <class Rings> EARSTRIP_RARE bool cover(const Rings &rings, bool compare)
     {
-        if (!_cdt.load(rings) || !_cdt.build() || (!_extraAllowed && _cdt.extraCount() > 0))
+        if (!_cdt.load(rings, compare) || !_cdt.build() || (!_extraAllowed && _cdt.extraCount() > 0))
             return false;
+        auto swapStrips = [&] {
+            std::swap(_strips, _cdt.strips());
+            std::swap(_stripEnds, _cdt.stripEnds());
+            std::swap(_stripCW, _cdt.stripClockwise());
+        };
+        // Reuse the larger buffer unless we still need the ears' result for the comparison.
+        if (!compare && _strips.capacity() > _cdt.strips().capacity())
+            swapStrips();
+        _cdt.makeStrips();
         if (compare) {
             const double area = _cdt.inputRingsArea();
             if (_cdt.closer(_strips, _stripEnds, area))
                 return false;
         }
-        std::swap(_strips, _cdt.strips());
-        std::swap(_stripEnds, _cdt.stripEnds());
-        std::swap(_stripCW, _cdt.stripClockwise());
+        swapStrips();
         _cdt.extraPoints(_extra);
         _droppedHoles = false;
         return true;
@@ -1845,23 +1971,19 @@ private:
         const uint32_t ringCount = (uint32_t)rings.count();
         if (ringCount == 0)
             return Status::Exact;
-        uint32_t total = (uint32_t)rings.size(0);
+        // Each hole can add two copies of the endpoints of its bridge.
+        uint64_t required = rings.size(0) + 2ULL * (ringCount - 1);
         for (uint32_t r = 1; r < ringCount; ++r)
-            total += (uint32_t)rings.size(r);
-        if (_nodes.size() < total + 2 * ringCount) {
-            const size_t capacity = total + 2 * ringCount;
-            _nodes.resize(capacity);
+            required += rings.size(r);
+        if (_work.size() < required) {
+            _work.grow(required);
             // Give the first strips room up front. On reuse, let the actual strip counts drive growth.
             if (!_strips.capacity()) {
+                const size_t capacity = (size_t)required + 2;
                 _strips.reserve(capacity + capacity / 2);
                 _stripEnds.reserve(capacity / 3);
                 _stripCW.reserve(capacity / 3);
             }
-            _slot.resize(capacity);
-            // An ear test reads up to four blockers at a time.
-            _itemX.resize(capacity + 3);
-            _itemY.resize(capacity + 3);
-            _itemNode.resize(capacity);
         }
 
         double area;
@@ -1879,7 +2001,7 @@ private:
                     emitConvex(3, area < 0);
                 return Status::Exact;
             }
-            if (count == 4 && convexQuad(_nodes[0], _nodes[1], _nodes[2], _nodes[3], area)) {
+            if (count == 4 && convexQuad(_work.nodes[0], _work.nodes[1], _work.nodes[2], _work.nodes[3], area)) {
                 emitConvex(4, area < 0);
                 return Status::Exact;
             }
@@ -1907,11 +2029,11 @@ private:
             linkRing(used, holeCount, holeArea > 0);
             const uint16_t id = (uint16_t)(_holes.size() + 1);
             setRing(used, holeCount, id);
-            _holes.push_back({_nodes[rightmost].x, _nodes[rightmost].y, rightmost, used, holeCount, id});
+            _holes.push_back({_work.nodes[rightmost].x, _work.nodes[rightmost].y, rightmost, used, holeCount, id});
             used += holeCount;
         }
         findTouches(used);
-        boundBlocks(used, total + 2 * ringCount);
+        boundBlocks(used, (uint32_t)required);
         _merged.assign(_holes.size() + 1, 0);
         _merged[0] = 1;
         _order.clear();
@@ -1954,10 +2076,10 @@ private:
     // and the rightmost node. Inlining lets the outer ring skip tracking its rightmost point.
     template <class Rings> EARSTRIP_INLINE uint32_t loadRing(const Rings &rings, uint32_t r, uint32_t first, uint32_t indexBase, double &area, uint32_t &rightmost)
     {
-        Node *n = _nodes.data() + first;
         const uint32_t size = (uint32_t)rings.size(r);
         if (size < 3)
             return 0;
+        Node *n = _work.nodes + first;
         double lastX = rings.x(r, 0), lastY = rings.y(r, 0), sum = 0, rightX = lastX;
         n[0].x = lastX;
         n[0].y = lastY;
@@ -1991,7 +2113,7 @@ private:
     // Links nodes [first, first + count) into a cycle, backwards when reversed.
     void linkRing(uint32_t first, uint32_t count, bool reversed)
     {
-        Node *n = _nodes.data();
+        Node *n = _work.nodes;
         const uint32_t last = first + count - 1;
         if (!reversed) {
             for (uint32_t i = first; i < last; ++i) {
@@ -2012,7 +2134,7 @@ private:
 
     void setRing(uint32_t first, uint32_t count, uint16_t ring)
     {
-        Node *n = _nodes.data();
+        Node *n = _work.nodes;
         for (uint32_t i = first; i < first + count; ++i)
             n[i].ring = ring;
     }
@@ -2020,23 +2142,23 @@ private:
     // Chains nodes at equal positions and flags positions that several rings share.
     void findTouches(uint32_t used)
     {
-        Node *n = _nodes.data();
+        Node *n = _work.nodes;
         const uint32_t bitCount = detail::bitWidth(used * 2 - 1);
         const uint32_t mask = (1u << bitCount) - 1;
-        _hash.assign(mask + 1, None);
-        uint32_t *same = _slot.data();
+        _scratch.assign(mask + 1, None);
+        uint32_t *same = _work.slot;
         for (uint32_t i = 0; i < used; ++i) {
             Node &a = n[i];
-            a.shared = 0;
+            a.reflex = a.shared = 0; // bridges copy whole nodes before classification
             same[i] = i;
             uint64_t key = detail::bits(a.x) * 0x9E3779B97F4A7C15ull ^ detail::bits(a.y) * 0xC2B2AE3D27D4EB4Full;
             key ^= key >> 31;
             key *= 0xBF58476D1CE4E5B9ull;
             uint32_t h = (uint32_t)(key >> 40) & mask;
             while (true) {
-                const uint32_t j = _hash[h];
+                const uint32_t j = _scratch[h];
                 if (j == None) {
-                    _hash[h] = i;
+                    _scratch[h] = i;
                     break;
                 }
                 if (samePos(n[j], a)) {
@@ -2054,8 +2176,8 @@ private:
     // Joins every unmerged hole that shares a vertex with the merged nodes [first, first + count), transitively.
     void joinTouchingRings(uint32_t first, uint32_t count)
     {
-        Node *n = _nodes.data();
-        const uint32_t *same = _slot.data();
+        Node *n = _work.nodes;
+        const uint32_t *same = _work.slot;
         _queue.clear();
         _queue.push_back(first);
         _queue.push_back(count);
@@ -2094,7 +2216,7 @@ private:
     EARSTRIP_INLINE void boundEdge(uint32_t v) { boundEdge(v, v >> BlockShift); }
     EARSTRIP_INLINE void boundEdge(uint32_t v, uint32_t block)
     {
-        const Node *n = _nodes.data();
+        const Node *n = _work.nodes;
         const Node &a = n[v], &b = n[a.next];
         Block &box = _blocks[block];
         box.minY = std::min(box.minY, std::min(a.y, b.y));
@@ -2105,8 +2227,8 @@ private:
     // Splices a hole into the boundary at a vertex they share; false when it touches nothing merged.
     bool joinTouching(const Hole &hole)
     {
-        Node *n = _nodes.data();
-        const uint32_t *same = _slot.data();
+        Node *n = _work.nodes;
+        const uint32_t *same = _work.slot;
         for (uint32_t s = hole.first; s < hole.first + hole.count; ++s) {
             if (!n[s].shared)
                 continue;
@@ -2136,10 +2258,10 @@ private:
     // true when the ring is convex: every corner strictly convex and the edges turn around once.
     bool classifyRing(uint32_t count, bool reversed)
     {
-        Node *n = _nodes.data();
-        double *itemX = _itemX.data(), *itemY = _itemY.data();
-        uint32_t *itemNode = _itemNode.data();
-        uint32_t *slot = _slot.data();
+        Node *n = _work.nodes;
+        double *itemX = _work.x, *itemY = _work.y;
+        uint32_t *itemNode = _work.items;
+        uint32_t *slot = _work.slot;
         const double sign = reversed ? -1.0 : 1.0;
         uint32_t found = 0;
         double ex = n[0].x - n[count - 1].x, ey = n[0].y - n[count - 1].y;
@@ -2167,7 +2289,7 @@ private:
     // True when the edges of the single ring turn around once: they switch their x direction twice.
     bool turnsOnce(uint32_t count) const
     {
-        const Node *n = _nodes.data();
+        const Node *n = _work.nodes;
         uint32_t turns = 0;
         int firstDir = 0, lastDir = 0;
         for (uint32_t i = 0; i < count; ++i) {
@@ -2183,10 +2305,10 @@ private:
     // Flags the corners of the linked boundary and collects blockers; returns the vertex count.
     uint32_t classifyCycle(uint32_t start)
     {
-        Node *n = _nodes.data();
-        double *itemX = _itemX.data(), *itemY = _itemY.data();
-        uint32_t *itemNode = _itemNode.data();
-        uint32_t *slot = _slot.data();
+        Node *n = _work.nodes;
+        double *itemX = _work.x, *itemY = _work.y;
+        uint32_t *itemNode = _work.items;
+        uint32_t *slot = _work.slot;
         uint32_t count = 0, found = 0, v = start;
         do {
             Node &node = n[v];
@@ -2300,7 +2422,7 @@ private:
     // A convex ring is one zig-zag strip, wound the way the ring runs.
     EARSTRIP_INLINE void emitConvex(uint32_t count, bool clockwise)
     {
-        const Node *n = _nodes.data();
+        const Node *n = _work.nodes;
         uint32_t lo = 1, hi = count - 1;
         put(n[0].index);
         while (lo <= hi) {
@@ -2324,7 +2446,7 @@ private:
     // True when point p lies in the sector of node t's corner.
     bool inSector(uint32_t t, double px, double py, bool strict) const
     {
-        const Node *n = _nodes.data();
+        const Node *n = _work.nodes;
         const Node &v = n[t], &a = n[v.prev], &c = n[v.next];
         const double c1 = cross(a.x, a.y, v.x, v.y, px, py), c2 = cross(v.x, v.y, c.x, c.y, px, py);
         if (cross(a, v, c) > 0)
@@ -2337,8 +2459,8 @@ private:
     {
         if (inSector(target, px, py, true))
             return target;
-        const Node *n = _nodes.data();
-        const uint32_t *same = _slot.data();
+        const Node *n = _work.nodes;
+        const uint32_t *same = _work.slot;
         uint32_t loose = inSector(target, px, py, false) ? target : None;
         for (uint32_t v = same[target]; v != target; v = same[v]) {
             if (!_merged[n[v].ring])
@@ -2354,7 +2476,7 @@ private:
     // Joins the hole through its rightmost node m to the boundary (Eberly); false when no boundary vertex is visible.
     bool bridge(uint32_t m, uint32_t &used)
     {
-        Node *n = _nodes.data();
+        Node *n = _work.nodes;
         const uint8_t *merged = _merged.data();
         const double mx = n[m].x, my = n[m].y;
         const Node &hp = n[n[m].prev], &hn = n[n[m].next];
@@ -2410,8 +2532,8 @@ private:
             n[m2].prev = mp;
             n[m2].next = edgeEnd;
             n[edgeEnd].prev = m2;
-            _slot[m2] = _slot[m];
-            _slot[m] = m2;
+            _work.slot[m2] = _work.slot[m];
+            _work.slot[m] = m2;
             boundEdge(onEdge);
             boundEdge(mp);
             boundEdge(m2);
@@ -2479,7 +2601,7 @@ private:
     // Bridge between boundary node t and hole node m: t -> m ... hole ... m' -> t'.
     void splice(uint32_t t, uint32_t m, uint32_t &used)
     {
-        Node *n = _nodes.data();
+        Node *n = _work.nodes;
         const uint32_t t2 = used++, m2 = used++;
         const uint32_t tn = n[t].next, mp = n[m].prev;
         n[t2] = n[t];
@@ -2492,10 +2614,10 @@ private:
         n[t2].prev = m2;
         n[t2].next = tn;
         n[tn].prev = t2;
-        _slot[t2] = _slot[t];
-        _slot[t] = t2;
-        _slot[m2] = _slot[m];
-        _slot[m] = m2;
+        _work.slot[t2] = _work.slot[t];
+        _work.slot[t] = t2;
+        _work.slot[m2] = _work.slot[m];
+        _work.slot[m] = m2;
         boundEdge(t);
         boundEdge(mp);
         boundEdge(m2);
@@ -2506,19 +2628,19 @@ private:
     // few blockers stay in one bucket.
     void buildIndex()
     {
-        const Node *n = _nodes.data();
+        const Node *n = _work.nodes;
         const uint32_t count = _blockerCount;
-        double *itemX = _itemX.data(), *itemY = _itemY.data();
-        uint32_t *itemNode = _itemNode.data();
-        uint32_t *slot = _slot.data();
+        double *itemX = _work.x, *itemY = _work.y;
+        uint32_t *itemNode = _work.items;
+        uint32_t *slot = _work.slot;
         _live = _built = count;
         _buckets = 1;
         // a short list stays as the classification wrote it
         if (count <= (_grid ? SmallGridBlockers : SmallBlockers))
             return;
         // the items are written in bucket order, so their nodes are read from a copy
-        _cycle.assign(itemNode, itemNode + count);
-        const uint32_t *blockers = _cycle.data();
+        _scratch.assign(itemNode, itemNode + count);
+        const uint32_t *blockers = _scratch.data();
         double minX = n[blockers[0]].x, minY = n[blockers[0]].y, maxX = minX, maxY = minY;
         for (uint32_t i = 0; i < count; ++i) {
             const uint32_t b = blockers[i];
@@ -2566,7 +2688,7 @@ private:
         using M = int64_t __attribute__((vector_size(16)));
         M ok = {-1, -1};
         for (uint32_t i = 0; i < used; ++i) {
-            const Node &v = _nodes[i];
+            const Node &v = _work.nodes[i];
             const D p = {v.x, v.y}, integers = {std::trunc(v.x), std::trunc(v.y)};
             ok &= (p <= (double)(1 << 23)) & (p >= (double)-(1 << 23)) & (integers == p);
         }
@@ -2637,8 +2759,8 @@ private:
     // (x = inf) being on the outer side of an edge; the rare hits are then checked against the corners.
     EARSTRIP_INLINE bool emptyTriangle(uint32_t begin, uint32_t end, const Node &a, const Node &b, const Node &c, uint32_t ia, uint32_t ic) const
     {
-        const double *xs = _itemX.data(), *ys = _itemY.data();
-        const uint32_t *slot = _slot.data();
+        const double *xs = _work.x, *ys = _work.y;
+        const uint32_t *slot = _work.slot;
         for (uint32_t base = begin; base < end; base += 32) {
             const uint32_t count = std::min(end - base, 32u);
 #if defined(EARSTRIP_GRID)
@@ -2666,13 +2788,13 @@ private:
     // The same for the first count items, a few: the pass leaves the neighbors out by their nodes.
     EARSTRIP_INLINE bool emptyTriangleFew(uint32_t count, const Node &a, const Node &b, const Node &c, uint32_t ia, uint32_t ic) const
     {
-        const double *xs = _itemX.data(), *ys = _itemY.data();
-        const uint32_t *nodes = _itemNode.data();
+        const double *xs = _work.x, *ys = _work.y;
+        const uint32_t *nodes = _work.items;
         // A single dent is often one of the two ends of the candidate diagonal.
         if (count == 1) {
             if (nodes[0] == ia || nodes[0] == ic)
                 return true;
-            const Node &p = _nodes[nodes[0]];
+            const Node &p = _work.nodes[nodes[0]];
             const double side = std::min(std::min(cross(a, b, p), cross(b, c, p)), cross(c, a, p));
             return !(side >= 0) || samePos(p, a) || samePos(p, b) || samePos(p, c);
         }
@@ -2697,13 +2819,13 @@ private:
 
     EARSTRIP_INLINE bool isEar(uint32_t v) const
     {
-        const Node &b = _nodes[v];
+        const Node &b = _work.nodes[v];
         return isEar(b.prev, v, b.next);
     }
 
     EARSTRIP_INLINE bool isEar(uint32_t ia, uint32_t v, uint32_t ic) const
     {
-        const Node *n = _nodes.data();
+        const Node *n = _work.nodes;
         const Node &b = n[v];
         if (b.reflex)
             return false;
@@ -2731,16 +2853,16 @@ private:
     void dropBlocker(Node &v, uint32_t id)
     {
         v.indexed = 0;
-        const uint32_t i = _slot[id];
+        const uint32_t i = _work.slot[id];
         _live--;
         if (_buckets == 1) {
-            const uint32_t last = _itemNode[_live];
-            _itemX[i] = _itemX[_live];
-            _itemY[i] = _itemY[_live];
-            _itemNode[i] = last;
-            _slot[last] = i;
+            const uint32_t last = _work.items[_live];
+            _work.x[i] = _work.x[_live];
+            _work.y[i] = _work.y[_live];
+            _work.items[i] = last;
+            _work.slot[last] = i;
         } else {
-            _itemX[i] = std::numeric_limits<double>::infinity();
+            _work.x[i] = std::numeric_limits<double>::infinity();
             if (_live * 2 < _built)
                 rebuildIndex();
         }
@@ -2750,9 +2872,9 @@ private:
     void rebuildIndex()
     {
         uint32_t found = 0;
-        double *itemX = _itemX.data(), *itemY = _itemY.data();
-        uint32_t *itemNode = _itemNode.data();
-        uint32_t *slot = _slot.data();
+        double *itemX = _work.x, *itemY = _work.y;
+        uint32_t *itemNode = _work.items;
+        uint32_t *slot = _work.slot;
         for (uint32_t i = 0; i < _built; ++i) {
             if (itemX[i] != std::numeric_limits<double>::infinity()) {
                 const uint32_t node = itemNode[i];
@@ -2770,7 +2892,7 @@ private:
     // Unlinks node v and refreshes the corners of its neighbors.
     EARSTRIP_INLINE void unlink(uint32_t v)
     {
-        Node *n = _nodes.data();
+        Node *n = _work.nodes;
         const uint32_t a = n[v].prev, c = n[v].next;
         Node &na = n[a], &nc = n[c];
         na.next = c;
@@ -2782,7 +2904,7 @@ private:
     // Drops repeated points and zero-area corners from the boundary through v; returns the vertex count.
     uint32_t cleanup(uint32_t &v, uint32_t count)
     {
-        Node *n = _nodes.data();
+        Node *n = _work.nodes;
         uint32_t since = 0;
         while (count >= 3 && since < count) {
             const Node &node = n[v];
@@ -2810,8 +2932,8 @@ private:
         const uint32_t end = _buckets == 1 ? _live : _built;
         uint32_t hits = 0;
         for (uint32_t i = 0; i < end; ++i) {
-            const double px = _itemX[i], py = _itemY[i];
-            const uint32_t node = _itemNode[i];
+            const double px = _work.x[i], py = _work.y[i];
+            const uint32_t node = _work.items[i];
             if (node == ia || node == ic || cross(a.x, a.y, b.x, b.y, px, py) < 0 || cross(b.x, b.y, c.x, c.y, px, py) < 0 ||
                 cross(c.x, c.y, a.x, a.y, px, py) < 0)
                 continue;
@@ -2826,17 +2948,17 @@ private:
     {
         if (count > SplitLimit)
             return false;
-        const Node *n = _nodes.data();
-        _cycle.clear();
+        const Node *n = _work.nodes;
+        _scratch.clear();
         uint32_t w = v;
         for (uint32_t i = 0; i < count; ++i, w = n[w].next)
-            _cycle.push_back(w);
-        _cycle.push_back(v);
+            _scratch.push_back(w);
+        _scratch.push_back(v);
         // A split changes the walking order. Rebuild the bounds for this loop before looking for its first crossing.
         if (count > BlockSize)
-            boundBlocks(count, count, _cycle.data());
+            boundBlocks(count, count, _scratch.data());
         for (uint32_t i = 0; i + 2 < count; ++i) {
-            const Node &a = n[_cycle[i]], &b = n[_cycle[i + 1]];
+            const Node &a = n[_scratch[i]], &b = n[_scratch[i + 1]];
             const double minX = std::min(a.x, b.x), maxX = std::max(a.x, b.x), minY = std::min(a.y, b.y), maxY = std::max(a.y, b.y);
             const uint32_t end = count - (i == 0); // skip the edge into a
             for (uint32_t j = i + 2; j < end; ++j) {
@@ -2844,14 +2966,14 @@ private:
                     j += BlockSize - 1;
                     continue;
                 }
-                const Node &c = n[_cycle[j]], &d = n[_cycle[j + 1]];
+                const Node &c = n[_scratch[j]], &d = n[_scratch[j + 1]];
                 if (std::max(c.x, d.x) < minX || std::min(c.x, d.x) > maxX || std::max(c.y, d.y) < minY || std::min(c.y, d.y) > maxY)
                     continue;
                 if (cross(a, b, c) * cross(a, b, d) < 0 && cross(c, d, a) * cross(c, d, b) < 0) {
-                    ia = _cycle[i];
-                    ib = _cycle[i + 1];
-                    ic = _cycle[j];
-                    id = _cycle[j + 1];
+                    ia = _scratch[i];
+                    ib = _scratch[i + 1];
+                    ic = _scratch[j];
+                    id = _scratch[j + 1];
                     return true;
                 }
             }
@@ -2861,7 +2983,7 @@ private:
 
     uint32_t cycleLength(uint32_t v) const
     {
-        const Node *n = _nodes.data();
+        const Node *n = _work.nodes;
         uint32_t count = 0, w = v;
         do {
             count++;
@@ -2873,7 +2995,7 @@ private:
     // Turns the cycle through v counter-clockwise; false when it has no area.
     bool orient(uint32_t v)
     {
-        Node *n = _nodes.data();
+        Node *n = _work.nodes;
         double area = 0;
         uint32_t w = v;
         do {
@@ -2895,7 +3017,7 @@ private:
     // Even-odd test of point p against the rings as loaded, before any bridge or cut.
     bool insideRings(double px, double py) const
     {
-        const Node *n = _nodes.data();
+        const Node *n = _work.nodes;
         bool inside = false;
         auto ring = [&](uint32_t first, uint32_t count) {
             for (uint32_t i = first, j = first + count - 1; i < first + count; j = i++) {
@@ -2913,7 +3035,7 @@ private:
     // A point just inside the counter-clockwise loop through v, left of the middle of its longest edge.
     void pointInside(uint32_t v, double &px, double &py) const
     {
-        const Node *n = _nodes.data();
+        const Node *n = _work.nodes;
         uint32_t best = v, w = v;
         double bestLen = -1;
         do {
@@ -2936,7 +3058,7 @@ private:
     // the smaller extra wedge is cut.
     void lobe(uint32_t u, uint32_t w, uint32_t extraA, double wedgeA, uint32_t extraB, double wedgeB)
     {
-        const Node *n = _nodes.data();
+        const Node *n = _work.nodes;
         const uint32_t third = wedgeA <= wedgeB ? extraA : extraB;
         const bool ccw = cross(n[u], n[w], n[third]) > 0;
         put(n[u].index);
@@ -2951,7 +3073,7 @@ private:
     // triangle that covers its lobe best.
     bool clipLoops(uint32_t v, uint32_t count)
     {
-        Node *n = _nodes.data();
+        Node *n = _work.nodes;
         _loops.clear();
         _loops.push_back(v);
         _loops.push_back(count);
@@ -2997,7 +3119,7 @@ private:
     // True when the lobe u, w and the crossing x is filled by the rings, tested at its centroid.
     bool insideLobe(uint32_t u, uint32_t w, double xx, double xy) const
     {
-        const Node *n = _nodes.data();
+        const Node *n = _work.nodes;
         return insideRings((n[u].x + n[w].x + xx) / 3, (n[u].y + n[w].y + xy) / 3);
     }
 
@@ -3005,7 +3127,7 @@ private:
     // or the corner at v when none is convex, and continues after it.
     void forcedCut(uint32_t &v, uint32_t count)
     {
-        Node *n = _nodes.data();
+        Node *n = _work.nodes;
         uint32_t best = v, bestHits = None, w = v;
         double bestArea = 0;
         for (uint32_t i = 0; i < count; ++i, w = n[w].next) {
@@ -3039,7 +3161,7 @@ private:
         if (count < 3)
             return true;
         buildIndex();
-        Node *n = _nodes.data();
+        Node *n = _work.nodes;
         uint32_t stall = 0;
         bool cleaned = false;
         while (count >= 3) {
