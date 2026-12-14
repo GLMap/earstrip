@@ -44,6 +44,10 @@ check('three dimensions', t.length === 6 && area(xyz, t, 3) === 100);
 const bowTie = [0, 0, 10, 10, 10, 0, 0, 10];
 t = earstrip(bowTie);
 check('bow tie: approximate, not refused', lastStatus() === 'approximate' && t.length > 0);
+const crossing = [11, 11, 4, 1, 20, 0, 22, 8, 29, 9, 4, 1, 0, 11];
+t = earstrip(crossing);
+check('forced cuts: counter-clockwise triangles', lastStatus() === 'approximate' && t.length > 0 &&
+    t.every((_, i) => i % 3 !== 0 || area(crossing, t.slice(i, i + 3)) > 0));
 setForcedCuts(false);
 earstrip(bowTie);
 check('bow tie without forced cuts: refused', lastStatus() === 'refused');
@@ -128,6 +132,9 @@ function sameDirect(name, data, holeList) {
 }
 sameDirect('square with a hole', withHole, [4]);
 sameDirect('bow tie', bowTie, []);
+setConstrained(false);
+sameDirect('forced cuts', crossing, []);
+setConstrained(true);
 sameDirect('200 holes', grid, gridHoles);
 sameDirect('lon/lat ring', lonlat, []);
 {

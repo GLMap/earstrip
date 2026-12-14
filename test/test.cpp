@@ -904,6 +904,18 @@ static void constrainedTests()
         printf("%-38s %s\n", "constrained: no added points allowed", good ? "PASS" : "FAIL");
         bad += !good;
     }
+    // Without extra points the last forced cut can be a clockwise triangle.
+    {
+        const Poly poly{{{2, 2}, {4, 0}, {1, 4}, {1, 0}, {0, 3}, {1, 1}, {4, 1}}};
+        earstrip::Triangulator<uint32_t> t;
+        t.setExtraPoints(false);
+        double area = 0;
+        std::string why;
+        const bool good = t.run(poly) == earstrip::Status::Approximate && t.extraPoints().empty() &&
+                          cover(t, poly[0], area, why) && area > 0;
+        printf("%-38s %s  %s\n", "forced cut: strip winding", good ? "PASS" : "FAIL", why.c_str());
+        bad += !good;
+    }
     // list mode gives what triangles() makes of the strips, for constrained polygons too
     {
         const Poly polys[] = {{{{0, 0}, {10, 10}, {10, 0}, {0, 10}}}, {{{0, 0}, {20, 20}, {20, 0}, {0, 10}}}};

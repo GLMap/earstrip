@@ -2968,9 +2968,11 @@ private:
         }
         const uint32_t a = n[best].prev, b = n[best].next;
         unlink(best);
+        // With no convex corner left, the forced cut at v can run clockwise.
+        const bool clockwise = triangleTurn(n[best], n[b], n[a]) < 0;
         put(n[best].index);
-        put(n[b].index);
-        put(n[a].index);
+        put(n[clockwise ? a : b].index);
+        put(n[clockwise ? b : a].index);
         endStrip(false);
         _forced = true;
         v = b;
