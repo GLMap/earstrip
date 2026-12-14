@@ -1,41 +1,74 @@
-# Numbers
+# earstrip 0.4.0 benchmarks
 
-OpenStreetMap polygons in tile coordinates: every polygon of zoom levels 13 and 9 of the Masovian Voivodeship, and
-the polygons of GLMap's world map tiles, some with up to 11,675 holes. One thread of an Apple M4 Pro, best of 7
-runs, Node 26.12 and Bun 1.3.10. The polygons and the commands for every row are under
-[Checking the numbers](README.md#checking-the-numbers) in the README.
+The [four datasets](DATA.md) contain 5,692,669 OpenStreetMap polygons in tile coordinates. The times below
+are the best of seven runs on one thread of an Apple M4 Pro, with input preparation outside the timed loop.
+The comparison uses earcut.hpp and earcut.js 3.2.4. [Checking the numbers](README.md#checking-the-numbers)
+has the build and run commands.
 
-| | earstrip | earcut |
-| --- | ---: | ---: |
-| zoom 13, 3,740,425 polygons, 28.9 million vertices: C++ (earcut.hpp 3.2.4) | 431 ms | 565 ms |
-| the same in WebAssembly, loop inside the module, V8 / JavaScriptCore (earcut.hpp) | 523 / 490 ms | 923 / 837 ms |
-| the same in WebAssembly, one call from JavaScript per polygon, V8 / JavaScriptCore | 610 / 612 ms | 996 / 946 ms |
-| the same through the JavaScript package, one call per polygon (earcut.js 3.2.4) | 691 / 737 ms | 1,107 / 1,292 ms |
-| the same through the package, all polygons in one call | 599 / 585 ms | |
-| the same through the package's direct calls, one call per polygon, strips | 605 / 585 ms | |
-| the same through the direct calls, all polygons in one call, restart index buffer | 575 / 551 ms | |
-| zoom 9, 683,742 polygons: C++ | 59 ms | 83 ms |
-| zoom 9 through the package, one call per polygon, V8 / JavaScriptCore | 98 / 103 ms | 159 / 159 ms |
-| world map tiles, 56,472 polygons, 3.4 million vertices: C++ | 397 ms | 2,815 ms |
-| world map tiles through the package, one call per polygon, V8 / JavaScriptCore | 560 / 549 ms | 4,873 / 4,042 ms |
-| indices per triangle | 1.66 as strips (1.95 at zoom 9), 3 as a list | 3 |
+## Native C++
 
-The two WebAssembly rows are the case of an engine that keeps its geometry in WebAssembly memory: 16-bit tile
-coordinates, strips left in the module, the JavaScript call copying only the input. The package's earcut-compatible
-call takes coordinates as JavaScript numbers and returns a new array of triangle indices on every call; its direct
-calls write the coordinates into the module and leave the result there, which is most of the way to the engine.
+Both libraries reuse their buffers and write 32-bit indices. For the two list columns every index refers to an
+input vertex. In earstrip this means calling `setTriangleList(true)` and `setExtraPoints(false)`. The default
+strip mode can add vertices where edges cross.
 
-On the world map tiles the ears alone take 690 ms: past 128 rings the constrained triangulation is faster than
-bridging every hole.
+| Dataset | Polygons | earstrip lists | earcut.hpp lists | earstrip strips | Indices per triangle in strips |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Masovia, zoom 13 | 3,740,425 | 411 ms | 546 ms | 362 ms | 1.66 |
+| Masovia, zoom 9 | 683,742 | 58 ms | 85 ms | 52 ms | 1.95 |
+| Masovia, unrepaired rings | 1,212,030 | 349 ms | 462 ms | 299 ms | 1.62 |
+| World map tiles | 56,472 | 316 ms | 2,966 ms | 308 ms | 1.67 |
 
-On the polygons the ears cannot cut exactly, the share of pixels where the triangles differ from an even-odd fill of
-the rings on a 128 × 128 grid, on average and at worst:
+A triangle list takes three indices per triangle. The strip column counts the vertex indices alone.
+The largest world polygon has 54,193 vertices and 11,674 holes. The native benchmark uses 32-bit indices
+because earcut.hpp reserves one bit for its Steiner flag. With 16-bit indices, vertex numbers above 32,767
+would wrap. For polygons with more than 128 rings, earstrip tries constrained triangulation first.
 
-| | earstrip | earcut.hpp |
-| --- | ---: | ---: |
-| zoom 13, 82 polygons | 0.15%, 2.6% | 31%, 483% |
-| zoom 9, 183 polygons | 0.7%, 24% | 12%, 236% |
-| 1,468 polygons of a map with unrepaired rings | 0.11%, 11% | 4.7%, 848% |
+## JavaScript and WebAssembly
 
-Part of what remains is where non-zero winding fills more than even-odd does, a ring walked twice for example. The
-WebAssembly module is 77 KB, 28 KB with gzip; the one without SIMD for older engines 74 KB, 28 KB.
+Times below are in milliseconds for the whole dataset. The first six rows use zoom 13. The JavaScript packages
+receive the same `Float64Array` per polygon and return a new array of triangle indices. The direct calls let the
+caller write into WebAssembly memory and read the output in place.
+
+| Package call | earstrip, Node 26.13.1 | earcut.js, Node | earstrip, Bun 1.3.10 | earcut.js, Bun |
+| --- | ---: | ---: | ---: | ---: |
+| One call per polygon | 677 | 1,125 | 769 | 1,386 |
+| One `batch()` call, triangle lists | 583 | | 610 | |
+| `direct.run()`, triangle lists | 644 | | 687 | |
+| `direct.run()`, strips | 573 | | 616 | |
+| `direct.run()`, restart buffer | 642 | | 672 | |
+| One `direct.batch()` call, restart buffer | 549 | | 566 | |
+| Zoom 9, one call per polygon | 102 | 176 | 108 | 171 |
+| World, one call per polygon | 494 | 5,286 | 543 | 4,842 |
+
+The [WebAssembly benchmark](bench/wasm/module.cpp) compiles both C++ libraries into a single module. It uses
+16-bit coordinates and indices for the zoom 13 dataset, where the largest polygon has 2,569 vertices. Output
+stays in module memory as strips for earstrip and triangle lists for earcut.hpp. In the first row the whole input
+is already in memory. In the second row JavaScript copies each polygon into the module.
+
+| Zoom 13, ms | earstrip, V8 | earcut.hpp, V8 | earstrip, JavaScriptCore | earcut.hpp, JavaScriptCore |
+| --- | ---: | ---: | ---: | ---: |
+| Loop inside WebAssembly | 532 | 1,013 | 504 | 918 |
+| One call per polygon | 624 | 1,097 | 623 | 1,033 |
+
+The package's SIMD module is 84,220 bytes, or 31,480 bytes with gzip at level 9. The scalar module is
+81,737 bytes, or 30,998 bytes compressed. These are the WASM binaries before embedding in JavaScript.
+
+## Coverage on difficult polygons
+
+The [native benchmark](bench/bench.cpp) selects polygons where earstrip's default strip mode returned
+`Constrained` or `Approximate`. For each polygon it compares the union of the triangles with an even-odd
+fill of the rings at the centers of a 128 × 128 grid over its bounding box. The error is the number of missing
+or extra pixels divided by the number of filled reference pixels. It can exceed 100% when triangles cover a
+large area outside a thin polygon.
+
+Each entry gives the mean per-polygon error followed by the worst error on the same selection.
+
+| Dataset | Polygons | earstrip lists | earcut.hpp lists | earstrip strips |
+| --- | ---: | ---: | ---: | ---: |
+| Zoom 13 | 82 | 2.76% / 50.37% | 30.73% / 483.19% | 0.15% / 2.57% |
+| Zoom 9 | 183 | 2.19% / 66.67% | 11.99% / 236.07% | 0.70% / 24.11% |
+| Unrepaired rings | 1,468 | 0.83% / 99.64% | 4.70% / 848.04% | 0.11% / 10.87% |
+
+The grid can miss narrow features. On self-intersecting rings, an even-odd fill can also differ from the
+non-zero winding rule used by the constrained triangulation. For example, a ring traced twice in the same
+direction is empty under even-odd fill and filled under non-zero winding.

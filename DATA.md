@@ -9,7 +9,7 @@ change: other data would come as bench-data-2.
 | --- | ---: | ---: | ---: | ---: | --- |
 | `z13.bin` | 3,740,425 | 3,763,815 | 28,943,266 | 92 MB | every polygon of zoom level 13 of GLMap's offline map of the Masovian Voivodeship, Poland, with the expected results |
 | `z9.bin` | 683,742 | 714,401 | 3,370,197 | 11 MB | the same map at zoom level 9, with the expected results |
-| `world.bin` | 56,472 | 199,272 | 3,431,387 | 8 MB | the polygons of GLMap's world map tiles, up to 11,675 holes in one |
+| `world.bin` | 56,472 | 199,272 | 3,431,387 | 8 MB | the polygons of GLMap's world map tiles, up to 11,674 holes in one |
 | `gom4old.bin` | 1,212,030 | 1,262,364 | 15,173,525 | 35 MB | an older build of the Masovian map, from before its rings were repaired on the tile grid: rings that cross or touch |
 
 ## Format

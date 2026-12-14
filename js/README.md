@@ -1,35 +1,31 @@
 # earstrip
 
-Polygon triangulation compiled to WebAssembly: ear clipping into triangle strips, and a constrained Delaunay
-triangulation for the polygons ears cannot cut. 1.6 to 2.3 times as fast as earcut on map polygons, 7 to 9 times on
-polygons with thousands of holes, and right where earcut paints the wrong area on broken rings.
+earstrip triangulates polygons in WebAssembly. It clips ears into triangle strips and can switch to a
+constrained Delaunay triangulation when clipping stalls. On 3.7 million OpenStreetMap polygons, earstrip
+processed 1.66 times as many polygons per second as earcut.js in Node and 1.80 times as many in Bun.
+Both libraries received one call per polygon.
 
-There are two ways to call it:
+- **In place of earcut.** `earstrip(data, holes, dim)` takes earcut's arguments and returns an array of triangle indices.
+- **Direct calls.** Write the polygon into the module's memory and read the result in place. The result can be
+  an index buffer ready for WebGL 2 or WebGPU.
 
-- **In place of earcut.** `earstrip(data, holes, dim)` takes earcut's arguments and returns the same kind of array.
-  Nothing else changes.
-- **Direct calls.** The polygon is written straight into the module's memory and the result is read from there:
-  the library copies nothing and allocates nothing per polygon, and the result can be an index buffer ready for
-  WebGL 2 or WebGPU.
-
-The module is inlined and compiles synchronously where the platform allows it; elsewhere `await ready` before the
-first call. It is 77 KB, 28 KB with gzip, and uses WebAssembly SIMD: Chrome and Edge 91, Firefox 89, Safari 16.4,
-Node 16.4 or later. Older engines get a 74 KB module without SIMD, with the same results, imported only there, and
-need `await ready` too. Bundlers that split chunks keep that module in a chunk of its own: webpack, Rollup and Vite,
-esbuild and Bun with `--splitting`. Without splitting both modules go into the bundle, 38 KB more with gzip.
+The package embeds the SIMD module and compiles it synchronously where possible. Use `await ready` before the
+first call to support asynchronous compilation and engines that load the fallback without SIMD. The raw WASM
+modules are 84 KB and 82 KB respectively, about 31 KB each with gzip. Code splitting lets the bundler keep the
+fallback in a separate chunk. The fallback's JavaScript wrapper with embedded WASM is 43 KB with gzip.
 
 ## In place of earcut
 
 ```js
-import earstrip from 'earstrip';
+import earstrip, { ready } from 'earstrip';
 
+await ready;
 // a square with a square hole: flat coordinates, then the vertex index where each hole starts
 const triangles = earstrip([0, 0, 10, 0, 10, 10, 0, 10, 2, 2, 8, 2, 8, 8, 2, 8], [4]);
 // [i0, i1, i2, ...], three indices per counter-clockwise triangle
 ```
 
-The triangulator cuts ears along zig-zag strips, so its own result is a set of triangle strips, about 1.7 indices per
-triangle on map polygons instead of 3:
+Use `strips()` for triangle strips. These averaged 1.66 indices per triangle on the zoom 13 map.
 
 ```js
 import { strips } from 'earstrip';
@@ -38,7 +34,7 @@ const { indices, ends, clockwise } = strips(vertices, holes);
 // strip k is indices[ends[k - 1] ?? 0 .. ends[k]); clockwise[k] tells the winding of its first triangle
 ```
 
-Many polygons in one call, which saves crossing into WebAssembly for each of them:
+Use `batch()` to send many polygons to WebAssembly in one call.
 
 ```js
 import { batch } from 'earstrip';
@@ -81,40 +77,45 @@ its first vertex, polygon k from `offsets[k]` on. Here every index is an input v
 
 ## Polygons that are not simple
 
-Polygons whose rings cross or touch, with a hole that crosses the boundary or with more than 128 rings go to a
-constrained Delaunay triangulation of the ring edges. It fills what lies inside the outer ring by non-zero winding
-and outside every hole. Where rings cross it adds a point: `strips()` and the direct `'restart'` and `'strips'`
-return those as `points`, x, y pairs, and index `n + k` (n input vertices) is point `k`. `earstrip()`, `batch()`,
-`direct.batch()` and the direct `'triangles'` never add points; such a polygon is cut again from the start with its
-crossings split into loops, each filled only if it lies inside the rings by the even-odd rule.
+If clipping stalls or a hole cannot be joined, earstrip tries a constrained Delaunay triangulation. For polygons
+with more than 128 rings it tries this first. It fills the region inside the outer ring by non-zero winding and
+outside every hole.
 
-`lastStatus()` says how the last polygon was covered: `exact`; `constrained`; `holes-left-out` when a hole could not
-be joined and the constrained triangulation did no better; `approximate` for the loops; `refused` when those were
-turned off with `setForcedCuts(false)`. `setConstrained(false)` sends everything the ears cannot finish to the loops.
+`strips()` and the direct `'restart'` and `'strips'` modes can add points where edges cross. They return these as
+x, y pairs in `points`. If the input has `n` vertices, index `n + k` refers to added point `k`. Use these modes when
+you need the closest coverage of crossing rings.
+
+`earstrip()`, `batch()`, `direct.batch()` and the direct `'triangles'` mode use only input vertices. When clipping
+stalls and the constrained result would need extra points, earstrip can split crossings into loops, test them
+against the even-odd fill and force the remaining cuts. This can leave gaps or overlaps.
+
+`lastStatus()` reports the last single-polygon call. It returns `exact`, `constrained`, `holes-left-out` for an
+unjoined hole, `approximate` for the fallback with forced cuts, or `refused` if clipping stalled and
+`setForcedCuts(false)` disabled that fallback. Batches do not update this status.
+`setConstrained(false)` disables the constrained triangulation.
 
 ## Speed
 
-OpenStreetMap polygons in tile coordinates, Apple M4 Pro, one thread, best of 7 runs, against earcut.js 3.2.4:
+These times compare earstrip 0.4.0 and earcut.js 3.2.4 on OpenStreetMap polygons in tile coordinates.
+Each entry is the best of seven runs on one thread of an Apple M4 Pro.
 
-| | V8 (Node 26) | JavaScriptCore (Bun 1.3) |
+| | V8 (Node 26.13.1) | JavaScriptCore (Bun 1.3.10) |
 |---|---:|---:|
-| 3,740,425 polygons of zoom 13: `earstrip()`, one call per polygon | 691 ms | 737 ms |
-| the same, all in one `batch()` call | 599 ms | 585 ms |
-| the same, `direct.run()` per polygon, `'strips'` | 605 ms | 585 ms |
-| the same, `direct.run()` per polygon, `'restart'` | 678 ms | 647 ms |
-| the same, all in one `direct.batch()` call, `'restart'` | 575 ms | 551 ms |
-| the same, earcut.js | 1,107 ms | 1,292 ms |
-| 56,472 polygons of world map tiles, up to 11,675 holes: `earstrip()` | 560 ms | 549 ms |
-| the same, earcut.js | 4,873 ms | 4,042 ms |
+| 3,740,425 polygons at zoom 13, `earstrip()`, one call per polygon | 677 ms | 769 ms |
+| the same, all in one `batch()` call | 583 ms | 610 ms |
+| the same, `direct.run()` per polygon, `'strips'` | 573 ms | 616 ms |
+| the same, `direct.run()` per polygon, `'restart'` | 642 ms | 672 ms |
+| the same, all in one `direct.batch()` call, `'restart'` | 549 ms | 566 ms |
+| the same, earcut.js | 1,125 ms | 1,386 ms |
+| 56,472 polygons of world map tiles, up to 11,674 holes, `earstrip()` | 494 ms | 543 ms |
+| the same, earcut.js | 5,286 ms | 4,842 ms |
 
-Beyond the triangulation itself, the time goes mostly into turning the strips into another layout: a list for
-`earstrip()`, a restart buffer for `'restart'`. Copying the coordinates in and making the JavaScript array cost little
-in V8, more in JavaScriptCore. `'strips'` hands the strips over as they are, and a batch also saves crossing into
-WebAssembly for every polygon. With the polygons as 16-bit coordinates already in WebAssembly memory and the loop
-inside the module, the same zoom 13 takes 523 ms in V8 and 490 ms in JavaScriptCore.
+`earstrip()` converts strips into a list and copies the result to a JavaScript array. The direct `'strips'` mode
+returns the strips as they are. A batch also saves crossing into WebAssembly for every polygon.
 
-On the polygons the ears cannot cut exactly, 82 at zoom 13, the triangles differ from an even-odd fill of the rings
-on 0.15% of the pixels on average and 2.6% at worst; earcut on 31% and 483%.
+On 82 difficult zoom 13 polygons, the [native coverage check](https://github.com/GLMap/earstrip/blob/v0.4.0/BENCHMARKS.md)
+measured average pixel errors of 2.76% for lists restricted to input vertices, 0.15% for strips that can add
+crossing points and 30.73% for earcut.hpp. The reference was the even-odd fill of the rings.
 
 ## Other helpers
 

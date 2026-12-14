@@ -151,7 +151,8 @@ int main(int argc, char **argv)
         polygons[p] = {xy.data(), ringPointStart.data() + polyRingStart[p], polyRingStart[p + 1] - polyRingStart[p]};
     printf("%u polygons, %u rings, %u points\n", polys, rings, points);
 
-    earstrip::Triangulator<uint16_t> strip;
+    // world.bin has a 54,193-vertex polygon. Earcut reserves one index bit for its Steiner flag.
+    earstrip::Triangulator<uint32_t> strip;
     if (check) {
         if (!haveHashes) {
             fprintf(stderr, "--check: the file has no result hashes\n");
@@ -171,17 +172,22 @@ int main(int argc, char **argv)
     }
 
     strip.setConstrained(constrained);
+    // Match earcut's output as well as measuring earstrip's default strips.
+    earstrip::Triangulator<uint32_t> list;
+    list.setConstrained(constrained);
+    list.setTriangleList(true);
+    list.setExtraPoints(false);
     size_t sink = 0;
-    auto runStrip = [&] {
+    auto run = [&](auto &t, const auto &indices) {
         const auto s = Clock::now();
         for (const Polygon &p : polygons) {
-            strip.run(p);
-            sink += strip.strips().size();
+            t.run(p);
+            sink += indices.size();
         }
         return std::chrono::duration<double, std::milli>(Clock::now() - s).count();
     };
 #ifdef WITH_EARCUT
-    mapbox::detail::Earcut<uint16_t> earcut;
+    mapbox::detail::Earcut<uint32_t> earcut;
     auto runEarcut = [&] {
         const auto s = Clock::now();
         for (const Polygon &p : polygons) {
@@ -191,9 +197,13 @@ int main(int argc, char **argv)
         return std::chrono::duration<double, std::milli>(Clock::now() - s).count();
     };
 #endif
-    double bestStrip = 1e30, bestEarcut = 1e30;
+    double bestStrip = 1e30, bestList = 1e30;
+#ifdef WITH_EARCUT
+    double bestEarcut = 1e30;
+#endif
     for (int r = 0; r < repeats; ++r) {
-        bestStrip = std::min(bestStrip, runStrip());
+        bestStrip = std::min(bestStrip, run(strip, strip.strips()));
+        bestList = std::min(bestList, run(list, list.triangleList()));
 #ifdef WITH_EARCUT
         bestEarcut = std::min(bestEarcut, runEarcut());
 #endif
@@ -201,8 +211,11 @@ int main(int argc, char **argv)
 
     // what each one makes of the polygons the ears cannot cut exactly
     size_t exact = 0, holes = 0, approximate = 0, covered = 0, added = 0, triangles = 0, indices = 0, strips = 0;
-    double devStrip = 0, devEarcut = 0, worstStrip = 0, worstEarcut = 0;
+    double devStrip = 0, devList = 0, worstStrip = 0, worstList = 0;
+#ifdef WITH_EARCUT
+    double devEarcut = 0, worstEarcut = 0;
     size_t stripBetter = 0, earcutBetter = 0;
+#endif
     std::vector<uint32_t> tris;
     for (const Polygon &p : polygons) {
         const auto s = strip.run(p);
@@ -210,35 +223,39 @@ int main(int argc, char **argv)
         holes += s == earstrip::Status::HolesLeftOut;
         indices += strip.strips().size();
         strips += strip.stripEnds().size();
-        std::vector<uint16_t> t16;
-        strip.triangles(t16);
-        triangles += t16.size() / 3;
+        strip.triangles(tris);
+        triangles += tris.size() / 3;
         if (s != earstrip::Status::Approximate && s != earstrip::Status::Constrained)
             continue;
         approximate += s == earstrip::Status::Approximate;
         covered += s == earstrip::Status::Constrained;
         added += strip.extraPoints().size() / 2;
-        tris.assign(t16.begin(), t16.end());
         const double ds = pixelError(p, tris, strip.extraPoints());
         devStrip += ds;
         worstStrip = std::max(worstStrip, ds);
+        list.run(p);
+        const double dl = list.triangleList() == tris ? ds : pixelError(p, list.triangleList());
+        devList += dl;
+        worstList = std::max(worstList, dl);
 #ifdef WITH_EARCUT
         earcut(p);
-        tris.assign(earcut.indices.begin(), earcut.indices.end());
-        const double de = pixelError(p, tris);
+        const double de = pixelError(p, earcut.indices);
         devEarcut += de;
         worstEarcut = std::max(worstEarcut, de);
         stripBetter += ds < de;
         earcutBetter += de < ds;
 #endif
     }
-    printf("earstrip:   best of %d %.1f ms; %zu triangles, %.3f indices per triangle in %zu strips\n", repeats, bestStrip, triangles,
+    printf("earstrip:   best of %d %.1f ms as a list (input vertices only)\n", repeats, bestList);
+    printf("            best of %d %.1f ms as strips; %zu triangles, %.3f indices per triangle in %zu strips\n", repeats, bestStrip, triangles,
         (double)indices / std::max<size_t>(triangles, 1), strips);
     const size_t hard = approximate + covered;
     printf("            exact %zu, holes left out %zu, constrained %zu with %zu added points, approximate %zu\n", exact, holes, covered, added, approximate);
-    printf("            on those %zu, wrong pixels against the even-odd fill: mean %.4f, worst %.4f\n", hard, hard ? devStrip / hard : 0.0, worstStrip);
+    printf("            on %zu constrained or approximate polygons, wrong pixels against the even-odd fill:\n", hard);
+    printf("            strips: mean %.4f, worst %.4f; list: mean %.4f, worst %.4f\n", hard ? devStrip / hard : 0.0, worstStrip,
+        hard ? devList / hard : 0.0, worstList);
 #ifdef WITH_EARCUT
-    printf("earcut.hpp: best of %d %.1f ms; on the same polygons wrong pixels mean %.4f, worst %.4f; closer: earstrip %zu, earcut %zu\n", repeats,
+    printf("earcut.hpp: best of %d %.1f ms; on the same polygons wrong pixels mean %.4f, worst %.4f; closer: earstrip strips %zu, earcut %zu\n", repeats,
         bestEarcut, hard ? devEarcut / hard : 0.0, worstEarcut, stripBetter, earcutBetter);
 #endif
     return sink == 42 ? 3 : 0;
