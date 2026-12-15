@@ -2,7 +2,7 @@
 
 earstrip triangulates polygons in WebAssembly. It clips ears into triangle strips and can switch to a
 constrained Delaunay triangulation when clipping stalls. On 3.7 million OpenStreetMap polygons, earstrip
-processed 1.66 times as many polygons per second as earcut.js in Node and 1.80 times as many in Bun.
+processed 1.73 times as many polygons per second as earcut.js in Node and 1.97 times as many in Bun.
 Both libraries received one call per polygon.
 
 - **In place of earcut.** `earstrip(data, holes, dim)` takes earcut's arguments and returns an array of triangle indices.
@@ -11,8 +11,8 @@ Both libraries received one call per polygon.
 
 The package embeds the SIMD module and compiles it synchronously where possible. Use `await ready` before the
 first call to support asynchronous compilation and engines that load the fallback without SIMD. The raw WASM
-modules are 84 KB and 82 KB respectively, about 31 KB each with gzip. Code splitting lets the bundler keep the
-fallback in a separate chunk. The fallback's JavaScript wrapper with embedded WASM is 43 KB with gzip.
+modules are 88 KB and 86 KB respectively, about 33 KB each with gzip. Code splitting lets the bundler keep the
+fallback in a separate chunk. The fallback's JavaScript wrapper with embedded WASM is 45 KB with gzip.
 
 ## In place of earcut
 
@@ -34,7 +34,8 @@ const { indices, ends, clockwise } = strips(vertices, holes);
 // strip k is indices[ends[k - 1] ?? 0 .. ends[k]); clockwise[k] tells the winding of its first triangle
 ```
 
-Use `batch()` to send many polygons to WebAssembly in one call.
+Use `batch()` to send many polygons to WebAssembly in one call. The module estimates the output size up front
+and writes each polygon's triangles directly into a shared index buffer.
 
 ```js
 import { batch } from 'earstrip';
@@ -96,31 +97,34 @@ unjoined hole, `approximate` for the fallback with forced cuts, or `refused` if 
 
 ## Speed
 
-These times compare earstrip 0.4.0 and earcut.js 3.2.4 on OpenStreetMap polygons in tile coordinates.
+These times compare earstrip 0.5.0 and earcut.js 3.2.4 on OpenStreetMap polygons in tile coordinates.
 Each entry is the best of seven runs on one thread of an Apple M4 Pro.
 
 | | V8 (Node 26.13.1) | JavaScriptCore (Bun 1.3.10) |
 |---|---:|---:|
-| 3,740,425 polygons at zoom 13, `earstrip()`, one call per polygon | 677 ms | 769 ms |
-| the same, all in one `batch()` call | 583 ms | 610 ms |
-| the same, `direct.run()` per polygon, `'strips'` | 573 ms | 616 ms |
-| the same, `direct.run()` per polygon, `'restart'` | 642 ms | 672 ms |
-| the same, all in one `direct.batch()` call, `'restart'` | 549 ms | 566 ms |
-| the same, earcut.js | 1,125 ms | 1,386 ms |
-| 56,472 polygons of world map tiles, up to 11,674 holes, `earstrip()` | 494 ms | 543 ms |
-| the same, earcut.js | 5,286 ms | 4,842 ms |
+| 3,740,425 polygons at zoom 13, `earstrip()`, one call per polygon | 655 ms | 712 ms |
+| the same, all in one `batch()` call | 534 ms | 546 ms |
+| the same, `direct.run()` per polygon, `'strips'` | 577 ms | 584 ms |
+| the same, `direct.run()` per polygon, `'restart'` | 639 ms | 638 ms |
+| the same, all in one `direct.batch()` call, `'triangles'` | 525 ms | 528 ms |
+| the same, all in one `direct.batch()` call, `'restart'` | 541 ms | 551 ms |
+| the same, earcut.js | 1,135 ms | 1,405 ms |
+| 56,472 polygons of world map tiles, up to 11,674 holes, `earstrip()` | 457 ms | 433 ms |
+| the same, earcut.js | 5,141 ms | 4,321 ms |
 
-`earstrip()` converts strips into a list and copies the result to a JavaScript array. The direct `'strips'` mode
-returns the strips as they are. A batch also saves crossing into WebAssembly for every polygon.
+`earstrip()` copies the triangle list into a JavaScript array. The direct `'strips'` mode returns the strips as
+they are. A batch also saves crossing into WebAssembly for every polygon. In Node, one `direct.batch()` call
+for triangle lists on the zoom 13 dataset used 767 MB of WebAssembly linear memory, down from 1,389 MB in
+0.4.0. Both measurements started with a fresh module and include the input and output buffers.
 
-On 82 difficult zoom 13 polygons, the [native coverage check](https://github.com/GLMap/earstrip/blob/v0.4.0/BENCHMARKS.md)
+On 82 difficult zoom 13 polygons, the [native coverage check](https://github.com/GLMap/earstrip/blob/v0.5.0/BENCHMARKS.md#coverage-on-difficult-polygons)
 measured average pixel errors of 2.76% for lists restricted to input vertices, 0.15% for strips that can add
 crossing points and 30.73% for earcut.hpp. The reference was the even-odd fill of the rings.
 
 ## Other helpers
 
 - `flatten(rings)` turns GeoJSON-style rings into `{ vertices, holes, dimensions }`.
-- `shrink()` frees the module's buffers, which otherwise keep the size of the largest polygon seen.
+- `shrink()` frees the buffers for reuse inside the module. The WebAssembly memory itself keeps its size.
 - `earstrip.d.ts` has the types.
 
 The C++ header the module is built from works natively as well: [GLMap/earstrip](https://github.com/GLMap/earstrip)

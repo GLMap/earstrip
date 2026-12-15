@@ -5,9 +5,14 @@ tiles. If clipping stalls on rings that cross or touch, earstrip tries a
 constrained Delaunay triangulation of the polygon. The library comes as a C++17 header and a WebAssembly module
 for JavaScript that takes the same arguments as [earcut](https://github.com/mapbox/earcut).
 
-On 3.7 million OpenStreetMap polygons, earstrip 0.4.0 produced triangle lists in 411 ms in C++ and strips in
-362 ms. The same polygons took 546 ms with earcut.hpp. With one JavaScript call per polygon, earstrip processed
-1.66 times as many polygons per second as earcut.js in Node and 1.80 times as many in Bun.
+On 3.7 million OpenStreetMap polygons, earstrip 0.5.0 produced triangle lists in 399 ms in C++ and strips in
+359 ms. The same polygons took 575 ms with earcut.hpp. With one JavaScript call per polygon, earstrip processed
+1.73 times as many polygons per second as earcut.js in Node and 1.97 times as many in Bun.
+
+On the same dataset, peak heap use for triangle lists fell by 39% from 0.4.0 when reusing one C++ triangulator.
+Processing the whole dataset in one `direct.batch()` call for triangle lists used 45% less WebAssembly linear memory.
+[Memory measurements](BENCHMARKS.md#memory) cover all four datasets.
+
 [GLMap](https://globus.software) uses earstrip to draw buildings, parks and lakes from offline maps on the phone.
 
 ## C++
@@ -40,7 +45,9 @@ coordinates with the vertex index where each hole starts work too, as in earcut.
 between runs. Call `shrink()` to give the memory back.
 
 To pack several polygons into one triangle list, call `t.appendTriangles(list, first)` after each run in strip mode.
-It adds `first` to each vertex index and keeps the existing entries. The resulting indices must fit in `Index`.
+It keeps the existing entries and adds `first` to each new index. Call `t.setExtraPoints(false)` before the first
+run if the vertex buffer contains only the input points. Then `first` is the number of input vertices in all
+preceding polygons, including their holes. The resulting indices must fit in `Index`.
 
 ## JavaScript
 
@@ -96,7 +103,9 @@ Rounding can make the products compare equal, so every possible hit is checked a
 Above 32 dents (80 with the four-point filter), the test reads only the buckets along the longer axis that the
 triangle spans. After cutting an ear, earstrip tries its neighbours first. Each cut there adds one index to the
 strip. The two ends of the strip carry the new edge until the strip stops, when the boundary links are updated.
-Convex rings, triangles and quads need no ear tests.
+Convex rings need no ear tests. For a single triangle or strictly convex quad, earstrip writes the result
+directly without building the boundary. Larger polygons share one allocation for the boundary nodes,
+the two coordinate arrays used by the ear test and the two arrays that map between them.
 
 Holes are joined to the outer ring by Eberly's bridges, rightmost first, with the cases tile grids produce: a vertex
 lying on the ray, and a hole that touches the outer ring at a vertex or inside an edge. With four holes or more a
@@ -109,21 +118,22 @@ constrained triangulation sorts vertices and segments in two stable counting pas
 
 Times are the best of seven runs on one thread of an Apple M4 Pro using OpenStreetMap polygons in tile
 coordinates. The native C++ benchmarks use 32-bit indices. Both list columns use only the input vertices.
-earcut.hpp 3.2.4 returns triangle lists only. The default strip mode in earstrip 0.4.0 can add vertices
+earcut.hpp 3.2.4 returns triangle lists only. The default strip mode in earstrip 0.5.0 can add vertices
 where edges cross.
 
 | Native C++ dataset | earstrip lists | earcut.hpp lists | earstrip strips |
 | --- | ---: | ---: | ---: |
-| Masovia, zoom 13 (3,740,425 polygons) | 411 ms | 546 ms | 362 ms |
-| World map tiles (56,472 polygons) | 316 ms | 2,966 ms | 308 ms |
+| Masovia, zoom 13 (3,740,425 polygons) | 399 ms | 575 ms | 359 ms |
+| World map tiles (56,472 polygons) | 309 ms | 3,018 ms | 301 ms |
 
 | Masovia, zoom 13 | V8 (Node) | JavaScriptCore (Bun) |
 | --- | ---: | ---: |
-| earstrip, strips inside WebAssembly | 532 ms | 504 ms |
-| earcut.hpp, lists inside WebAssembly | 1,013 ms | 918 ms |
-| earstrip, one JavaScript call per polygon | 677 ms | 769 ms |
-| earcut.js 3.2.4, one JavaScript call per polygon | 1,125 ms | 1,386 ms |
-| earstrip, one `direct.batch()` call for a single restart buffer | 549 ms | 566 ms |
+| earstrip, strips inside WebAssembly | 501 ms | 476 ms |
+| earcut.hpp, lists inside WebAssembly | 990 ms | 874 ms |
+| earstrip, one JavaScript call per polygon | 655 ms | 712 ms |
+| earcut.js 3.2.4, one JavaScript call per polygon | 1,135 ms | 1,405 ms |
+| earstrip, one `direct.batch()` call for triangle lists | 525 ms | 528 ms |
+| earstrip, one `direct.batch()` call for a single restart buffer | 541 ms | 551 ms |
 
 [BENCHMARKS.md](BENCHMARKS.md) includes zoom 9, the older map with unrepaired rings and the coverage checks.
 
@@ -144,7 +154,7 @@ libraries are [earcut.hpp](https://github.com/mapbox/earcut.hpp/tree/v3.2.4) and
 
 ```sh
 make data                                     # downloads them into data/, checks data/SHA256SUMS
-make bench/bench EARCUT=/path/to/earcut.hpp/include/mapbox
+make -B bench/bench EARCUT=/path/to/earcut.hpp/include/mapbox
 bench/bench data/z13.bin -r 7 --check         # also z9, omit --check for world and gom4old
 js/build.sh                                   # em++ on PATH or EMSDK set
 node js/test/test.mjs data/z13.bin            # the WebAssembly build against the native results, every polygon
