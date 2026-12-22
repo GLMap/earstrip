@@ -6,9 +6,9 @@ constrained Delaunay triangulation of the polygon. The library comes as a C++17 
 for JavaScript that takes the same arguments as [earcut](https://github.com/mapbox/earcut).
 
 On 2 million OpenStreetMap polygons from map tiles all over the world, earstrip 0.6.0 produced triangle lists in
-830 ms in C++ and strips in 846 ms. The same polygons took 2,089 ms with earcut.hpp. With one JavaScript call per
-polygon, earstrip processed 3.49 times as many polygons per second as earcut.js in Node and 3.34 times as many
-in Bun.
+823 ms in C++ and strips in 838 ms. The nine other open source libraries we [timed](#numbers) took between 1.4 and
+33 seconds. With one JavaScript call per polygon, earstrip processed 3.49 times as many polygons per second as
+earcut.js in Node and 3.34 times as many in Bun.
 
 On the same dataset, peak heap use for triangle lists fell by 58% from 0.5.0 when reusing one C++ triangulator.
 Processing the whole dataset in one `batch()` call used 40% less WebAssembly linear memory.
@@ -91,15 +91,38 @@ the constrained triangulation did no better. `setExtraPoints(false)` keeps every
 their crossings split into loops, each filled by the even-odd rule, and the last corners are cut by force
 (`Approximate`). With `setForcedCuts(false)` earstrip stops there instead (`Refused`).
 
+## Fractions and large coordinates
+
+Map tiles are the best case: their coordinates are small whole numbers, and earstrip cuts them in 16 bits. `run()`
+takes any other coordinates as well. It decides for every polygon by itself, and there is nothing to set:
+
+| | In 16 bits | In doubles |
+| --- | --- | --- |
+| Which polygons | whole coordinates less than 16,384 from the first vertex; up to 65,535 vertices, each hole counting as two more | all others: fractions, whole numbers further apart, more vertices |
+| Arithmetic | exact, in 32-bit integers | exact for whole numbers up to 2²⁶ apart, otherwise rounded |
+| Working memory, all arrays together | 16 bytes per vertex | 40 bytes per vertex |
+| 2 million polygons of zoom 13 tiles | 823 ms | 1,255 ms in degrees |
+
+What counts is how far a polygon reaches, not where it lies.
+
+**Whole numbers** up to 2²⁶, or 67 million, apart lose nothing. With all coordinates multiplied by 1,000, each of the
+2.6 million benchmark polygons gets the strips it has in 16 bits.
+
+With **fractions** the calculations are rounded in the last bit, so a vertex on the edge of another ring can count as
+lying a hair beside it. Rings that only touch may then count as crossing, and the constrained triangulation takes over
+for that polygon. We converted the 2.6 million polygons to degrees with seven decimals, as GeoJSON often has them. This
+happened to 151 of them, and no area was off by more than 0.0014%. Without extra points, that is after
+`setExtraPoints(false)` and in the triangle lists and batches of the JavaScript package, 14 polygons were off by more
+than 1%, the worst by 38%. [BENCHMARKS.md](BENCHMARKS.md#coordinates-beyond-16-bits) has the details.
+
 ## How it works
 
 The ideas behind earstrip and what each of them saves are told step by step in
 [Cutting map polygons into triangles](https://globus.software/blog/2026/10/16/cutting-map-polygons/).
 
-The boundary is a cycle of linked vertices. Where all coordinates are whole numbers less than 2¹⁴ away from the first
-vertex, as in map tiles, a vertex takes eight bytes: x and y as 16-bit offsets from the first one, and two 16-bit
-links. The orientation tests then get by with 32-bit integers. All other polygons use doubles and 32-bit links: those
-with fractional coordinates, such as GeoJSON in degrees, with larger ones or with more than about 65,000 vertices.
+The boundary is a cycle of linked vertices. [In 16 bits](#fractions-and-large-coordinates) a vertex takes eight bytes:
+x and y as offsets from the first one, and two links. The orientation tests then get by with 32-bit integers. All other
+polygons use doubles and 32-bit links. After a polygon that did not fit, the next 15 go to doubles without a try.
 
 Only a reflex vertex can stop a corner from being an ear, so the ear test reads the dents of the polygon alone. It
 keeps their positions together, four bytes per dent, and tests four at a time with SSE2, NEON or WebAssembly SIMD.
@@ -120,22 +143,53 @@ strips in between.
 Holes are joined to the outer ring by Eberly's bridges, rightmost first, with the cases tile grids produce: a vertex
 lying on the ray, and a hole that touches the outer ring at a vertex or inside an edge. A bridge passes over the
 boundary in blocks of 4 vertices, 16 in doubles, skipping those whose edges its ray cannot meet or that lie beyond the
-nearest crossing found so far. The orientation tests are exact for integer coordinates within ±2²⁵ in the ears and for
-32-bit integers in the constrained triangulation, which rounds other input to a 2³⁰ grid over the polygon's bounding
+nearest crossing found so far. The orientation tests are exact for integer coordinates up to 2²⁶ apart in the ears and
+for 32-bit integers in the constrained triangulation, which rounds other input to a 2³⁰ grid over the polygon's bounding
 box. For dense integer ranges the constrained triangulation sorts vertices and segments in two stable counting passes
 using the sweep's buffers.
 
 ## Numbers
 
 Times are the best of seven runs on one thread of an Apple M4 Pro using OpenStreetMap polygons in tile
-coordinates. The native C++ benchmarks use 32-bit indices. Both list columns use only the input vertices.
-earcut.hpp 3.2.4 returns triangle lists only. The default strip mode in earstrip 0.6.0 can add vertices
-where edges cross.
+coordinates. [BENCHMARKS.md](BENCHMARKS.md) has the details.
 
-| Native C++ dataset | earstrip lists | earcut.hpp lists | earstrip strips |
-| --- | ---: | ---: | ---: |
-| Zoom 13 tiles (2,018,586 polygons) | 830 ms | 2,089 ms | 846 ms |
-| World map tiles (56,472 polygons) | 271 ms | 3,060 ms | 270 ms |
+### C++ and Rust
+
+We timed nine other open source libraries on the same polygons, each with the fastest settings we found. There are
+2,018,566 polygons from zoom 13 tiles, 556,832 from zoom 9 and the 56,472 of the world map tiles. Every row but the
+second is for triangle lists. The slower libraries got two to five runs instead of seven.
+
+| | Zoom 13 | Zoom 9 | World map | Peak heap, zoom 13 | Not exact |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **earstrip 0.6.0** | **823 ms** | **899 ms** | **265 ms** | 1.3 MB | 0 |
+| earstrip 0.6.0, strips | 838 ms | 899 ms | 264 ms | 1.2 MB | 0 |
+| earcut.hpp 3.2.5 | 2,095 ms | 2,081 ms | 2,974 ms | 1.2 MB | 8 |
+| earcut 0.4.12 (Rust) | 2,272 ms | 1,968 ms | 1,989 ms | 1.4 MB | 8 |
+| lyon 1.0 (Rust) | 2,960 ms | 1,942 ms | 306 ms | 1.9 MB | 1,353 |
+| iTriangle 0.53 (Rust) | 3,704 ms | 3,037 ms | 567 ms | 3.1 MB | 0 |
+| libtess2 | 6,564 ms | 4,706 ms | 1,406 ms | 22.5 MB | 1 |
+| GEOS 3.15.1 | 15,205 ms | 15,108 ms | 8,271 ms | 2.6 MB | 923 |
+| Manifold 4.0 | 27,211 ms | 19,054 ms | 9,145 ms | 3.2 MB | 1 |
+| CDT 2.1 | 33,179 ms | 18,850 ms | 2,699 ms | 2.1 MB | 0 |
+
+The last column counts the polygons, of all 2.6 million, that a library refused or did not cover exactly. The few whose
+rings cross are left out, 20 at zoom 13 and 519 at zoom 9: the libraries do not agree on what is inside them.
+
+iTriangle can skip its checks for polygons whose rings do not touch either, and poly2tri takes no others. On those
+alone:
+
+| | Zoom 13 | Zoom 9 | World map | Peak heap, zoom 13 |
+| --- | ---: | ---: | ---: | ---: |
+| **earstrip 0.6.0** | **820 ms** | **778 ms** | **66 ms** | 1.3 MB |
+| iTriangle 0.53 without checks | 1,416 ms | 1,002 ms | 87 ms | 1.1 MB |
+| poly2tri | 18,712 ms | 10,327 ms | 856 ms | 3.6 MB |
+
+earstrip is not the fastest on every polygon. The larger one is, the more reflex vertices each ear test has to look at,
+while iTriangle and lyon sweep a line across it once. At zoom 9 iTriangle without checks is faster from about 500
+vertices on, and lyon from about 2,000. Only 0.8% of the polygons there have more than 500
+([times by size](BENCHMARKS.md#other-libraries)).
+
+### JavaScript
 
 | Zoom 13 tiles | V8 (Node) | JavaScriptCore (Bun) |
 | --- | ---: | ---: |
@@ -145,8 +199,6 @@ where edges cross.
 | earcut.js 3.2.4, one JavaScript call per polygon | 4,036 ms | 4,182 ms |
 | earstrip, one `direct.batch()` call for triangle lists | 1,022 ms | 1,043 ms |
 | earstrip, one `direct.batch()` call for a single restart buffer | 1,135 ms | 1,137 ms |
-
-[BENCHMARKS.md](BENCHMARKS.md) includes zoom 9, the older map with unrepaired rings and the coverage checks.
 
 ## Building
 
@@ -159,9 +211,10 @@ node js/test/test.mjs              # WebAssembly tests
 ## Checking the numbers
 
 The polygons are in the [bench-data-2](https://github.com/GLMap/earstrip/releases/tag/bench-data-2) release, 235 MB
-packed. [DATA.md](DATA.md) describes them. They are OpenStreetMap data under the ODbL. The two comparison
-libraries are [earcut.hpp](https://github.com/mapbox/earcut.hpp/tree/v3.2.4) and
-[earcut.js](https://github.com/mapbox/earcut/tree/v3.2.4).
+packed. [DATA.md](DATA.md) describes them. They are OpenStreetMap data under the ODbL. The commands below compare
+earstrip with [earcut.hpp](https://github.com/mapbox/earcut.hpp/tree/v3.2.4) and
+[earcut.js](https://github.com/mapbox/earcut/tree/v3.2.4). The program for the other libraries is not in this
+repository.
 
 ```sh
 make data                                     # downloads them into data/, checks data/SHA256SUMS
