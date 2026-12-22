@@ -1,8 +1,8 @@
 # earstrip
 
 earstrip triangulates polygons in WebAssembly. It clips ears into triangle strips and can switch to a
-constrained Delaunay triangulation when clipping stalls. On 3.7 million OpenStreetMap polygons, earstrip
-processed 1.73 times as many polygons per second as earcut.js in Node and 1.97 times as many in Bun.
+constrained Delaunay triangulation when clipping stalls. On 2 million OpenStreetMap polygons, earstrip
+processed 3.49 times as many polygons per second as earcut.js in Node and 3.34 times as many in Bun.
 Both libraries received one call per polygon.
 
 - **In place of earcut.** `earstrip(data, holes, dim)` takes earcut's arguments and returns an array of triangle indices.
@@ -11,8 +11,8 @@ Both libraries received one call per polygon.
 
 The package embeds the SIMD module and compiles it synchronously where possible. Use `await ready` before the
 first call to support asynchronous compilation and engines that load the fallback without SIMD. The raw WASM
-modules are 88 KB and 86 KB respectively, about 33 KB each with gzip. Code splitting lets the bundler keep the
-fallback in a separate chunk. The fallback's JavaScript wrapper with embedded WASM is 45 KB with gzip.
+modules are 117 KB and 105 KB respectively, 47 KB and 44 KB with gzip. Code splitting lets the bundler keep the
+fallback in a separate chunk. The fallback's JavaScript wrapper with embedded WASM is 59 KB with gzip.
 
 ## In place of earcut
 
@@ -25,7 +25,7 @@ const triangles = earstrip([0, 0, 10, 0, 10, 10, 0, 10, 2, 2, 8, 2, 8, 8, 2, 8],
 // [i0, i1, i2, ...], three indices per counter-clockwise triangle
 ```
 
-Use `strips()` for triangle strips. These averaged 1.66 indices per triangle on the zoom 13 map.
+Use `strips()` for triangle strips. These averaged 1.57 indices per triangle on the zoom 13 tiles.
 
 ```js
 import { strips } from 'earstrip';
@@ -34,8 +34,8 @@ const { indices, ends, clockwise } = strips(vertices, holes);
 // strip k is indices[ends[k - 1] ?? 0 .. ends[k]); clockwise[k] tells the winding of its first triangle
 ```
 
-Use `batch()` to send many polygons to WebAssembly in one call. The module estimates the output size up front
-and writes each polygon's triangles directly into a shared index buffer.
+Use `batch()` to send many polygons to WebAssembly in one call. The module writes the triangles of all polygons
+into one index buffer, over its copy of the coordinates.
 
 ```js
 import { batch } from 'earstrip';
@@ -76,6 +76,9 @@ A whole tile in one call: `direct.batchInput(polygons, vertexCount, holeCount)` 
 'restart')` returns `{ indices, offsets }` as views: one restart index buffer for the whole tile, indices counting from
 its first vertex, polygon k from `offsets[k]` on. Here every index is an input vertex.
 
+`direct.batch(polygons, 2, 'restart', true)` writes the indices over the coordinates it has already read, which are
+lost: the module then needs memory for little more than the input. `batch()` always does this with its own copy.
+
 ## Polygons that are not simple
 
 If clipping stalls or a hole cannot be joined, earstrip tries a constrained Delaunay triangulation. For polygons
@@ -97,29 +100,29 @@ unjoined hole, `approximate` for the fallback with forced cuts, or `refused` if 
 
 ## Speed
 
-These times compare earstrip 0.5.0 and earcut.js 3.2.4 on OpenStreetMap polygons in tile coordinates.
+These times compare earstrip 0.6.0 and earcut.js 3.2.4 on OpenStreetMap polygons in tile coordinates.
 Each entry is the best of seven runs on one thread of an Apple M4 Pro.
 
 | | V8 (Node 26.13.1) | JavaScriptCore (Bun 1.3.10) |
 |---|---:|---:|
-| 3,740,425 polygons at zoom 13, `earstrip()`, one call per polygon | 655 ms | 712 ms |
-| the same, all in one `batch()` call | 534 ms | 546 ms |
-| the same, `direct.run()` per polygon, `'strips'` | 577 ms | 584 ms |
-| the same, `direct.run()` per polygon, `'restart'` | 639 ms | 638 ms |
-| the same, all in one `direct.batch()` call, `'triangles'` | 525 ms | 528 ms |
-| the same, all in one `direct.batch()` call, `'restart'` | 541 ms | 551 ms |
-| the same, earcut.js | 1,135 ms | 1,405 ms |
-| 56,472 polygons of world map tiles, up to 11,674 holes, `earstrip()` | 457 ms | 433 ms |
-| the same, earcut.js | 5,141 ms | 4,321 ms |
+| 2,018,586 polygons of zoom 13 tiles, `earstrip()`, one call per polygon | 1,158 ms | 1,252 ms |
+| the same, all in one `batch()` call | 1,037 ms | 1,085 ms |
+| the same, `direct.run()` per polygon, `'strips'` | 1,110 ms | 1,108 ms |
+| the same, `direct.run()` per polygon, `'restart'` | 1,208 ms | 1,199 ms |
+| the same, all in one `direct.batch()` call, `'triangles'` | 1,022 ms | 1,043 ms |
+| the same, all in one `direct.batch()` call, `'restart'` | 1,135 ms | 1,137 ms |
+| the same, earcut.js | 4,036 ms | 4,182 ms |
+| 56,472 polygons of world map tiles, up to 11,674 holes, `earstrip()` | 365 ms | 336 ms |
+| the same, earcut.js | 5,249 ms | 4,175 ms |
 
 `earstrip()` copies the triangle list into a JavaScript array. The direct `'strips'` mode returns the strips as
-they are. A batch also saves crossing into WebAssembly for every polygon. In Node, one `direct.batch()` call
-for triangle lists on the zoom 13 dataset used 767 MB of WebAssembly linear memory, down from 1,389 MB in
-0.4.0. Both measurements started with a fresh module and include the input and output buffers.
+they are. A batch also saves crossing into WebAssembly for every polygon. In Node, one `batch()` call on the
+zoom 13 dataset used 780 MB of WebAssembly linear memory, down from 1,293 MB in 0.5.0. Both measurements
+started with a fresh module and include the input and output buffers.
 
-On 82 difficult zoom 13 polygons, the [native coverage check](https://github.com/GLMap/earstrip/blob/v0.5.0/BENCHMARKS.md#coverage-on-difficult-polygons)
-measured average pixel errors of 2.76% for lists restricted to input vertices, 0.15% for strips that can add
-crossing points and 30.73% for earcut.hpp. The reference was the even-odd fill of the rings.
+On 1,468 difficult polygons of an older map with unrepaired rings, the [native coverage check](https://github.com/GLMap/earstrip/blob/v0.6.0/BENCHMARKS.md#coverage-on-difficult-polygons)
+measured average pixel errors of 0.83% for lists restricted to input vertices, 0.11% for strips that can add
+crossing points and 4.70% for earcut.hpp. The reference was the even-odd fill of the rings.
 
 ## Other helpers
 

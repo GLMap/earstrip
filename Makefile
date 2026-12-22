@@ -17,8 +17,8 @@ bench/bench: bench/bench.cpp include/earstrip.hpp
 	$(CXX) -std=c++17 -O3 -Iinclude $(if $(EARCUT),-DWITH_EARCUT -I$(EARCUT)) bench/bench.cpp -o $@
 
 # The polygons the benchmarks and the README numbers use (OpenStreetMap data, ODbL: see DATA.md), from the
-# bench-data-1 release, checked against data/SHA256SUMS.
-DATA_URL ?= https://github.com/GLMap/earstrip/releases/download/bench-data-1
+# bench-data-2 release, checked against data/SHA256SUMS.
+DATA_URL ?= https://github.com/GLMap/earstrip/releases/download/bench-data-2
 DATA := data/z13.bin data/z9.bin data/world.bin data/gom4old.bin
 SHA256 := $(shell command -v sha256sum >/dev/null 2>&1 && echo sha256sum || echo shasum -a 256)
 

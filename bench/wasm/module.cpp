@@ -56,8 +56,8 @@ static uint32_t fnv(uint32_t h, uint32_t v)
     return h;
 }
 
-static earstrip::Triangulator<uint16_t> clipper;
-static mapbox::detail::Earcut<uint16_t> earcut;
+static earstrip::Triangulator<uint32_t> clipper;
+static mapbox::detail::Earcut<uint32_t> earcut;
 
 extern "C" {
 EMSCRIPTEN_KEEPALIVE void *wasmAlloc(uint32_t size) { return malloc(size); }
@@ -118,9 +118,9 @@ EMSCRIPTEN_KEEPALIVE uint32_t runOneEarcut(const int16_t *xy, const uint32_t *st
     earcut(EarcutPoly{{(const Pt *)xy, starts, rings}});
     return (uint32_t)earcut.indices.size();
 }
-EMSCRIPTEN_KEEPALIVE const uint16_t *earcutIndices() { return earcut.indices.data(); }
+EMSCRIPTEN_KEEPALIVE const uint32_t *earcutIndices() { return earcut.indices.data(); }
 
-EMSCRIPTEN_KEEPALIVE const uint16_t *strips() { return clipper.strips().data(); }
+EMSCRIPTEN_KEEPALIVE const uint32_t *strips() { return clipper.strips().data(); }
 EMSCRIPTEN_KEEPALIVE uint32_t stripsSize() { return (uint32_t)clipper.strips().size(); }
 EMSCRIPTEN_KEEPALIVE const uint32_t *stripEnds() { return clipper.stripEnds().data(); }
 EMSCRIPTEN_KEEPALIVE uint32_t stripEndsSize() { return (uint32_t)clipper.stripEnds().size(); }

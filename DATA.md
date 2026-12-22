@@ -1,16 +1,22 @@
 # Benchmark data
 
 The four files of polygons behind the numbers in the [README](README.md). They are in the
-[bench-data-1](https://github.com/GLMap/earstrip/releases/tag/bench-data-1) release, 147 MB packed; `make data`
-downloads them into `data/` and checks them against [data/SHA256SUMS](data/SHA256SUMS). A release's files never
-change: other data would come as bench-data-2.
+[bench-data-2](https://github.com/GLMap/earstrip/releases/tag/bench-data-2) release, 235 MB packed; `make data`
+downloads them into `data/` and checks them against [data/SHA256SUMS](data/SHA256SUMS). It keeps files that are
+already there, so remove those of another release first. A release's files never change: other data would come as
+bench-data-3.
 
 | File | Polygons | Rings | Points | Packed | What |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `z13.bin` | 3,740,425 | 3,763,815 | 28,943,266 | 92 MB | every polygon of zoom level 13 of GLMap's offline map of the Masovian Voivodeship, Poland, with the expected results |
-| `z9.bin` | 683,742 | 714,401 | 3,370,197 | 11 MB | the same map at zoom level 9, with the expected results |
+| `z13.bin` | 2,018,586 | 2,155,788 | 46,775,372 | 126 MB | 23,739 tiles of zoom level 13, up to 35 from each of GLMap's 682 offline maps, with the expected results |
+| `z9.bin` | 557,351 | 958,866 | 25,558,943 | 66 MB | 679 tiles of zoom level 9, at most one from each map, with the expected results |
 | `world.bin` | 56,472 | 199,272 | 3,431,387 | 8 MB | the polygons of GLMap's world map tiles, up to 11,674 holes in one |
-| `gom4old.bin` | 1,212,030 | 1,262,364 | 15,173,525 | 35 MB | an older build of the Masovian map, from before its rings were repaired on the tile grid: rings that cross or touch |
+| `gom4old.bin` | 1,212,030 | 1,262,364 | 15,173,525 | 35 MB | an older build of the map of the Masovian Voivodeship, Poland, from before its rings were repaired on the tile grid: rings that cross or touch |
+
+The offline maps cover the whole world. Their tiles are picked by a hash of the tile's position, and a tile that
+several maps have is taken once. The numbers up to earstrip 0.5.0 come from
+[bench-data-1](https://github.com/GLMap/earstrip/releases/tag/bench-data-1): its `z13.bin` and `z9.bin` hold the
+Masovian map alone, its other two files are the same.
 
 ## Format
 
