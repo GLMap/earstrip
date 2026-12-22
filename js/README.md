@@ -11,8 +11,8 @@ Both libraries received one call per polygon.
 
 The package embeds the SIMD module and compiles it synchronously where possible. Use `await ready` before the
 first call to support asynchronous compilation and engines that load the fallback without SIMD. The raw WASM
-modules are 117 KB and 105 KB respectively, 47 KB and 44 KB with gzip. Code splitting lets the bundler keep the
-fallback in a separate chunk. The fallback's JavaScript wrapper with embedded WASM is 59 KB with gzip.
+modules are 117 KB and 106 KB respectively, 47 KB and 44 KB with gzip. Code splitting lets the bundler keep the
+fallback in a separate chunk. The fallback's JavaScript wrapper with embedded WASM is 60 KB with gzip.
 
 ## In place of earcut
 
@@ -89,14 +89,15 @@ outside every hole.
 x, y pairs in `points`. If the input has `n` vertices, index `n + k` refers to added point `k`. Use these modes when
 you need the closest coverage of crossing rings.
 
-`earstrip()`, `batch()`, `direct.batch()` and the direct `'triangles'` mode use only input vertices. When clipping
-stalls and the constrained result would need extra points, earstrip can split crossings into loops, test them
-against the even-odd fill and force the remaining cuts. This can leave gaps or overlaps.
+`earstrip()`, `batch()`, `direct.batch()` and the direct `'triangles'` mode use only input vertices. Where two edges
+cross, both are bent through the nearest of their four ends, which covers slightly too much or too little there. Of a
+bow tie with only four vertices one half is lost.
 
 `lastStatus()` reports the last single-polygon call. It returns `exact`, `constrained`, `holes-left-out` for an
-unjoined hole, `approximate` for the fallback with forced cuts, or `refused` if clipping stalled and
-`setForcedCuts(false)` disabled that fallback. Batches do not update this status.
-`setConstrained(false)` disables the constrained triangulation.
+unjoined hole, `approximate` when edges were bent or corners cut by force, or `refused` when clipping stalled and
+`setForcedCuts(false)` rules both out. Batches do not update this status.
+`setConstrained(false)` disables the constrained triangulation. Polygons that would need it are then split into loops at
+their crossings, and the last corners are cut by force.
 
 ## Speed
 
@@ -121,7 +122,7 @@ zoom 13 dataset used 780 MB of WebAssembly linear memory, down from 1,293 MB in 
 started with a fresh module and include the input and output buffers.
 
 On 1,468 difficult polygons of an older map with unrepaired rings, the [native coverage check](https://github.com/GLMap/earstrip/blob/v0.6.0/BENCHMARKS.md#coverage-on-difficult-polygons)
-measured average pixel errors of 0.83% for lists restricted to input vertices, 0.11% for strips that can add
+measured average pixel errors of 0.12% for lists restricted to input vertices, 0.11% for strips that can add
 crossing points and 4.70% for earcut.hpp. The reference was the even-odd fill of the rings.
 
 ## Other helpers

@@ -136,8 +136,8 @@ export function lastStatus() {
     return ['exact', 'holes-left-out', 'approximate', 'refused', 'constrained'][ex.lastStatus()];
 }
 
-// When a polygon runs out of ears and the constrained triangulation cannot take it, cut it anyway (the default) or
-// give up and leave it partly covered.
+// When a polygon runs out of ears and the constrained triangulation cannot cover it exactly, cover it approximately (the
+// default) or give up and leave it partly covered.
 export function setForcedCuts(on) {
     ex.setForcedCuts(on ? 1 : 0);
 }

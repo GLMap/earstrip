@@ -77,19 +77,21 @@ ears run out, or the triangles they leave cover the wrong area.
 When clipping stalls or a hole cannot be joined, earstrip tries a constrained Delaunay triangulation of the ring edges. It
 fills what lies inside the outer ring by the non-zero winding rule and outside every hole. Where two edges cross it
 adds a point next to the crossing: `extraPoints()` has their coordinates, and index `n + k` in the strips is point
-`k`. Polygons with more than 128 rings go there directly, because joining that many holes to the boundary takes the
-ears quadratic time. The constrained mesh uses 32-bit edge indices and supports up to 536,870,911 points, including
-added points, or fewer if limited by the vertex index type. Beyond that limit earstrip falls back to clipping.
+`k`. With `setExtraPoints(false)` every index stays an input vertex: both edges are bent through the nearest of their
+four ends instead. Polygons with more than 128 rings go there directly, because joining that many holes to the
+boundary takes the ears quadratic time. The constrained mesh uses 32-bit edge indices and supports up to 536,870,911
+points, including added points, or fewer if limited by the vertex index type. Beyond that limit earstrip falls back to
+clipping.
 
 On an older map whose rings were not repaired, 1,468 polygons used constrained triangulation. Their average pixel
-error against an even-odd fill was 0.11% with added points, 0.83% using only input vertices and 4.70% with earcut.hpp.
+error against an even-odd fill was 0.11% with added points, 0.12% using only input vertices and 4.70% with earcut.hpp.
 See [the coverage check](BENCHMARKS.md#coverage-on-difficult-polygons) for the sampling method.
 
-`run()` says how a polygon was covered: `Exact`, `Constrained`, or `HolesLeftOut` when a hole could not be joined and
-the constrained triangulation did no better. `setExtraPoints(false)` keeps every index an input vertex, and
-`setConstrained(false)` turns the constrained triangulation off; polygons that would need it are then cut again with
-their crossings split into loops, each filled by the even-odd rule, and the last corners are cut by force
-(`Approximate`). With `setForcedCuts(false)` earstrip stops there instead (`Refused`).
+`run()` says how a polygon was covered: `Exact`, `Constrained`, `Approximate` when edges were bent, or `HolesLeftOut`
+when a hole could not be joined and the constrained triangulation did no better. `setConstrained(false)` turns the
+constrained triangulation off; polygons that would need it are then cut again with their crossings split into loops,
+each filled by the even-odd rule, and the last corners are cut by force (also `Approximate`). With
+`setForcedCuts(false)` earstrip neither bends edges nor forces cuts: what the ears cannot finish is `Refused`.
 
 ## Fractions and large coordinates
 
@@ -112,8 +114,8 @@ With **fractions** the calculations are rounded in the last bit, so a vertex on 
 lying a hair beside it. Rings that only touch may then count as crossing, and the constrained triangulation takes over
 for that polygon. We converted the 2.6 million polygons to degrees with seven decimals, as GeoJSON often has them. This
 happened to 151 of them, and no area was off by more than 0.0014%. Without extra points, that is after
-`setExtraPoints(false)` and in the triangle lists and batches of the JavaScript package, 14 polygons were off by more
-than 1%, the worst by 38%. [BENCHMARKS.md](BENCHMARKS.md#coordinates-beyond-16-bits) has the details.
+`setExtraPoints(false)` and in the triangle lists and batches of the JavaScript package, it was at most 0.022%.
+[BENCHMARKS.md](BENCHMARKS.md#coordinates-beyond-16-bits) has the details.
 
 ## How it works
 

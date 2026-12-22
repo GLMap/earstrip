@@ -64,7 +64,8 @@ namespace earstrip {
 enum class Status {
     Exact,        // the triangles cover the polygon exactly
     HolesLeftOut, // a hole could not be joined to the boundary (it lies outside or crosses it) and is left out
-    Approximate,  // the boundary ran out of ears (the polygon is not simple); the rest was cut by forced cuts
+    Approximate,  // the polygon is not simple: crossing edges were bent through a vertex nearby, or the boundary ran out of
+                  // ears and the rest was cut by forced cuts
     Refused,      // as Approximate, with forced cuts switched off: the strips cover only what the ears did
     Constrained,  // covered by the constrained triangulation: the rings cross, a hole could not be joined or there are
                   // more than 128 rings; what lies inside ring 0 by non-zero winding and outside every hole
@@ -469,8 +470,9 @@ struct Storage {
 #endif
 
 // Constrained Delaunay triangulation of the ring edges into strips. The rings' crossings are rerouted through a grid
-// point next to them, which becomes an added point. Kept: what lies inside ring 0 (non-zero winding) and outside every
-// hole. Integer input of 32 bits is used as it is; other input is rounded to a 2^30 grid over its bounding box.
+// point next to them, which becomes an added point, or through a vertex near them. Kept: what lies inside ring 0
+// (non-zero winding) and outside every hole. Integer input of 32 bits is used as it is; other input is rounded to a 2^30
+// grid over its bounding box.
 template <class Index> class Constrained {
     static constexpr uint32_t None = UINT32_MAX;
     // Input and added points the strips can index
@@ -649,6 +651,8 @@ template <class Index> class Constrained {
     bool _exactCircle = false; // in-circle fits 64 bits
     bool _smallArea = false;   // ring areas fit 64 bits
     bool _integral = false;    // every coordinate is an integer of 32 bits: no rounding to the grid
+    bool _addPoints = true;    // where segments cross
+    bool _bent = false;        // some went through a vertex away from their crossing
     bool _failed = false;      // a limit was hit during segment insertion
 
     // ---------- fill rule ----------
@@ -716,9 +720,12 @@ public:
         return true;
     }
 
-    // Triangulates the loaded rings; false when a limit was hit.
-    EARSTRIP_RARE bool build()
+    // Triangulates the loaded rings; false when a limit was hit. Without addPoints segments that cross go through a vertex
+    // near the crossing.
+    EARSTRIP_RARE bool build(bool addPoints)
     {
+        _addPoints = addPoints;
+        _bent = false;
         _extraCount = 0;
         _vertexCount = _inputVertices = 0;
         _triangleCount = 0;
@@ -778,7 +785,7 @@ public:
             out.push_back(p.y);
         }
     }
-    uint32_t extraCount() const { return _extraCount; }
+    Status status() const { return _bent ? Status::Approximate : Status::Constrained; }
 
     // Doubled area of ring 0 minus the holes, as the rings are given.
     double inputRingsArea() const
@@ -1425,8 +1432,8 @@ private:
 
     // ---------- constraints ----------
 
-    // Makes the segment a -> b a chain of edges and adds its winding; a crossing with an edge the rule sees adds a
-    // vertex at the rounded crossing point and reroutes both through it.
+    // Makes the segment a -> b a chain of edges and adds its winding; a crossing with an edge the rule sees reroutes both
+    // through one vertex.
     EARSTRIP_INLINE void insertSegment(const Pending &s)
     {
         if (s.a == s.b)
@@ -1543,7 +1550,7 @@ private:
         assert(head == _crossed.size());
     }
 
-    // Segment s crosses edge h: both go through a vertex at the rounded crossing point.
+    // Segment s crosses edge h: both go through a vertex at the rounded crossing point or, without added points, near it.
     void resolve(const Pending &s, uint32_t h)
     {
         if (++_work > _workLimit) {
@@ -1555,7 +1562,7 @@ private:
         setWind(h, Wind{0, 0});
         if (twin(h) != None)
             setWind(twin(h), Wind{0, 0});
-        const uint32_t x = insertPoint(crossing(s.a, s.b, r, l), r);
+        const uint32_t x = _addPoints ? insertPoint(crossing(s.a, s.b, r, l), r) : vertexNear(s.a, s.b, r, l);
         if (x == None) {
             fail();
             return;
@@ -1564,6 +1571,23 @@ private:
         _pending.push_back({r, x, w});
         _pending.push_back({x, s.b, s.wind});
         _pending.push_back({s.a, x, s.wind});
+    }
+
+    // The vertex at the rounded crossing point of a -> b and c -> d or, when there is none, the end that lies nearest to
+    // the other segment: bending that one through it changes the least area, half the smallest of these turns.
+    uint32_t vertexNear(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+    {
+        uint32_t x = None;
+        if (locate(crossing(a, b, c, d), c, x) == Location::Vertex)
+            return x;
+        _bent = true;
+        auto turn = [&](uint32_t from, uint32_t to, uint32_t v) {
+            const Vertex p = at(from), q = at(to), r = at(v);
+            return (Int128::mul(q.x - p.x, r.y - p.y) - Int128::mul(q.y - p.y, r.x - p.x)).abs();
+        };
+        const uint32_t ends[] = {a, b, c, d};
+        const Int128 turns[] = {turn(c, d, a), turn(c, d, b), turn(a, b, c), turn(a, b, d)};
+        return ends[std::min_element(turns, turns + 4) - turns];
     }
 
     void fail()
@@ -2028,15 +2052,15 @@ public:
     bool holesLeftOut() const { return _droppedHoles; }
 
     // When the boundary runs out of ears, cut the corners that do the least damage instead of giving up (default on).
-    // Only used when the constrained triangulation is off or fails.
+    // Only used when the constrained triangulation is off or fails. Off, crossings that lack extra points are refused too.
     void setForcedCuts(bool on) { _forcedCuts = on; }
 
     // Polygons the ears cannot finish, those with a hole the ears leave out (when that covers the rings' area better)
     // and those with more than 128 rings go to the constrained triangulation (default on): Status::Constrained.
     void setConstrained(bool on) { _constrained = on; }
 
-    // Lets the constrained triangulation add points where rings cross (default on); off, such polygons take the ears'
-    // way instead, so every index is an input vertex.
+    // Lets the constrained triangulation add points where rings cross (default on); off, it bends the crossing edges through
+    // a vertex nearby (Status::Approximate), so every index is an input vertex.
     void setExtraPoints(bool on) { _extraAllowed = on; }
 
     // Points added by the last run as x, y pairs: index n + k in the strips is point k, n being the number of input
@@ -2272,10 +2296,10 @@ private:
         // With many rings the constrained triangulation goes first; when it fails, it would fail again after the ears
         const bool manyRings = _constrained && rings.count() > MaxEarRings;
         if (manyRings && cover(rings, false))
-            return Status::Constrained;
+            return _cdt.status();
         const Status s = runOnce(rings);
         if (_constrained && !manyRings && (s == Status::Refused || s == Status::HolesLeftOut) && cover(rings, s == Status::HolesLeftOut))
-            return Status::Constrained;
+            return _cdt.status();
         if (s != Status::Refused || !_forcedCuts)
             return s;
         _careful = true;
@@ -2284,11 +2308,11 @@ private:
         return Status::Approximate;
     }
 
-    // Replaces the result by the constrained triangulation; false keeps what the ears did: when it hits a limit, adds
-    // points that are not allowed or, with compare, covers an area no closer to the rings' than the ears.
+    // Replaces the result by the constrained triangulation; false keeps what the ears did: when it hits a limit, is only
+    // approximate with forced cuts off or, with compare, covers an area no closer to the rings' than the ears.
     template <class Rings> EARSTRIP_RARE bool cover(const Rings &rings, bool compare)
     {
-        if (!_cdt.load(rings, compare, _work.storage) || !_cdt.build() || (!_extraAllowed && _cdt.extraCount() > 0))
+        if (!_cdt.load(rings, compare, _work.storage) || !_cdt.build(_extraAllowed) || (!_forcedCuts && _cdt.status() == Status::Approximate))
             return false;
         const bool asList = _listMode && !compare;
         auto swapStrips = [&] {
@@ -2347,7 +2371,8 @@ private:
         const detail::Origin<detail::Coordinate<decltype(outer)>> origin(outer.x(0), outer.y(0));
         if (Small<N> && !origin.whole())
             return false;
-        _work.template lay<N>(count);
+        // The second run can make two copies for every node of a boundary it splits.
+        _work.template lay<N>(count + (_careful ? 2 * std::min<uint64_t>(count, SplitLimit) : 0));
         _holes.clear();
         _copies.clear();
         _outerSize = (uint32_t)outer.size();
@@ -3495,43 +3520,43 @@ private:
         return inside;
     }
 
-    // A point just inside the counter-clockwise loop through v, left of the middle of its longest edge.
-    void pointInside(uint32_t v, double &px, double &py) const
+    // Leads the boundary from u to w past a crossing: straight on, or through a copy of p or q where that moves less area.
+    void leadPast(uint32_t u, uint32_t w, double straight, uint32_t p, double byP, uint32_t q, double byQ)
+    {
+        Node *n = nodes<Node>();
+        if (std::min(byP, byQ) <= straight) {
+            const uint32_t c = copy<Node>(byP <= byQ ? p : q);
+            n[u].next = c;
+            n[c].prev = u;
+            u = c;
+        }
+        n[u].next = w;
+        n[w].prev = u;
+    }
+
+    // True when the rings fill (even-odd) most of what the strips from first on cover, going by about 64 of their triangles.
+    EARSTRIP_RARE bool filled(size_t first) const
     {
         const Node *n = nodes<Node>();
-        uint32_t best = v, w = v;
-        double bestLen = -1;
-        do {
-            const Node &p = n[w], &q = n[p.next];
-            const double len = (q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y);
-            if (len > bestLen) {
-                bestLen = len;
-                best = w;
+        uint32_t k = first ? _stripEnds[first - 1] : 0, seen = 0;
+        const uint32_t step = 1 + ((uint32_t)_strips.size() - k) / 64;
+        double sum = 0;
+        for (size_t s = first; s < _stripEnds.size(); k = _stripEnds[s++]) {
+            for (; k + 2 < _stripEnds[s]; ++k) {
+                if (seen++ % step)
+                    continue;
+                const Node &a = n[_strips[k]], &b = n[_strips[k + 1]], &c = n[_strips[k + 2]];
+                const double area = std::abs(turn(a, b, c));
+                sum += insideRings((a.x + b.x + c.x) / 3, (a.y + b.y + c.y) / 3) ? area : -area;
             }
-            w = p.next;
-        } while (w != v);
-        const Node &p = n[best], &q = n[p.next];
-        const double e = 1e-4;
-        px = (p.x + q.x) / 2 - (q.y - p.y) * e;
-        py = (p.y + q.y) / 2 + (q.x - p.x) * e;
+        }
+        return sum >= 0;
     }
 
-    // Covers the lobe a loop of two vertices u -> w stands for: the lobe runs from u to w through the crossing x, which
-    // lies on the edge s0 -> s1 at ts and on t0 -> t1 at tt; of the two triangles of real vertices around it, the one with
-    // the smaller extra wedge is cut.
-    EARSTRIP_RARE void lobe(uint32_t u, uint32_t w, uint32_t extraA, double wedgeA, uint32_t extraB, double wedgeB)
-    {
-        const Node *n = nodes<Node>();
-        const uint32_t third = wedgeA <= wedgeB ? extraA : extraB;
-        const bool ccw = turn(n[u], n[w], n[third]) > 0;
-        _strips.insert(_strips.end(), {indexOf<Node>(u), indexOf<Node>(ccw ? w : third), indexOf<Node>(ccw ? third : w)});
-        endStrip((uint32_t)_strips.size(), false);
-    }
-
-    // Second run of a polygon the ears could not finish: the boundary is cut at every crossing into loops, a -> b
-    // crossing c -> d giving a -> d ... and b ... c -> b. Each loop the rings fill (even-odd, so both lobes of a figure
-    // eight and not a hole) is turned counter-clockwise and clipped on its own; a loop of two vertices becomes the
-    // triangle that covers its lobe best.
+    // Second run of a polygon the ears could not finish: the boundary is cut into loops at every crossing x, a -> b
+    // crossing c -> d giving a -> x -> d ... and c -> x -> b .... In place of x a loop takes one of the other two ends, or
+    // nothing, whichever moves the least area. Each is turned counter-clockwise and clipped on its own, and stays when the
+    // rings fill it (even-odd, so both lobes of a figure eight and not a hole).
     EARSTRIP_RARE bool clipLoops(uint32_t v, uint32_t count)
     {
         Node *n = nodes<Node>();
@@ -3545,43 +3570,29 @@ private:
                 continue;
             uint32_t ia, ib, ic, id;
             if (findCrossing(s, c, ia, ib, ic, id)) {
-                // the crossing lies on a -> b at t and on c -> d at u
-                const double ca = turn(n[ic], n[id], n[ia]), cb = turn(n[ic], n[id], n[ib]);
-                const double cc = turn(n[ia], n[ib], n[ic]), cd = turn(n[ia], n[ib], n[id]);
-                const double t = ca / (ca - cb), u = cc / (cc - cd);
-                const double xx = n[ia].x + t * (n[ib].x - n[ia].x), xy = n[ia].y + t * (n[ib].y - n[ia].y);
-                n[ia].next = id;
-                n[id].prev = ia;
-                n[ic].next = ib;
-                n[ib].prev = ic;
+                // x and two of the ends make a triangle; the areas of the four are to each other as the products of these
+                const double ca = std::abs(turn(n[ic], n[id], n[ia])), cb = std::abs(turn(n[ic], n[id], n[ib]));
+                const double cc = std::abs(turn(n[ia], n[ib], n[ic])), cd = std::abs(turn(n[ia], n[ib], n[id]));
+                leadPast(ia, id, ca * cd, ic, ca * cc, ib, cb * cd);
+                leadPast(ic, ib, cb * cc, ia, ca * cc, id, cb * cd);
                 _forced = true;
-                const uint32_t la = cycleLength(ia), lb = cycleLength(ib);
-                if (la == 2 && insideLobe(ia, id, xx, xy))
-                    lobe(id, ia, ic, u, ib, 1 - t);
-                if (lb == 2 && insideLobe(ib, ic, xx, xy))
-                    lobe(ib, ic, ia, t, id, 1 - u);
-                _loops.push_back(ia);
-                _loops.push_back(la);
-                _loops.push_back(ib);
-                _loops.push_back(lb);
+                for (uint32_t w : {ia, ib}) {
+                    _loops.push_back(w);
+                    _loops.push_back(cycleLength(w));
+                }
                 continue;
             }
             if (!orient(s))
                 continue;
-            double px, py;
-            pointInside(s, px, py);
-            if (!insideRings(px, py))
-                continue;
+            const size_t strips = _stripEnds.size(), indices = _strips.size();
             cutBoundary<Node>(s, classify<Node>(s));
+            if (!filled(strips)) {
+                _strips.resize(indices);
+                _stripEnds.resize(strips);
+                _stripCW.resize(strips);
+            }
         }
         return true;
-    }
-
-    // True when the lobe u, w and the crossing x is filled by the rings, tested at its centroid.
-    bool insideLobe(uint32_t u, uint32_t w, double xx, double xy) const
-    {
-        const Node *n = nodes<Node>();
-        return insideRings((n[u].x + n[w].x + xx) / 3, (n[u].y + n[w].y + xy) / 3);
     }
 
     // ---- the blockers of the ear test, as the cutting keeps them
@@ -3749,6 +3760,8 @@ private:
                 if (!cleaned || Small<N> || !_careful)
                     break;
                 forcedCut(cut);
+                if (cut.count < 3)
+                    return true;
                 cleaned = false;
             }
             if (cleaned)

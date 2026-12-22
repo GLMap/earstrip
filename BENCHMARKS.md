@@ -114,14 +114,14 @@ triangulation takes them in any case. All others need at most 387 KB in 16 bits 
 
 Multiplied by 1,000, each of the 2,631,870 polygons gets the strips it has in tile coordinates. Fractions are rounded,
 and rings that only touch can then count as crossing, or really cross: seven decimals move a vertex by up to 3% of a
-step of the zoom 13 grid. Such polygons go to the constrained triangulation. Without extra points it cannot always
-cover them. Then forced cuts do the rest, or a hole is left out:
+step of the zoom 13 grid. Such polygons go to the constrained triangulation. Without extra points it bends crossing
+edges through a vertex nearby:
 
 | All three tile sets | Constrained because of the conversion | Area off with extra points, the default | Not exact with `setExtraPoints(false)` |
 | --- | ---: | ---: | ---: |
 | Multiplied by 1,000 | 0 | 0 | 0 |
-| Divided by ten | 149 | 0 | 20, by at most 0.8% of the area |
-| Degrees | 151 | 12, by at most 0.0014% | 115, 14 of them by more than 1%, at worst 38% |
+| Divided by ten | 149 | 0 | 0 |
+| Degrees | 151 | 12, by at most 0.0014% | 116, by at most 0.022% |
 
 In degrees earcut.hpp 3.2.5 is off by more than 1% on 64 polygons, at worst by 948%.
 
@@ -153,8 +153,8 @@ into the module.
 | Loop inside WebAssembly | 1,020 | 3,321 | 988 | 3,039 |
 | One call per polygon | 1,075 | 3,369 | 1,062 | 3,112 |
 
-The package's SIMD module is 116,710 bytes, or 46,667 bytes with `gzip -9n`. The scalar module is
-105,307 bytes, or 43,911 bytes compressed. These are the WASM binaries before embedding in JavaScript.
+The package's SIMD module is 117,410 bytes, or 46,984 bytes with `gzip -9n`. The scalar module is
+106,072 bytes, or 44,287 bytes compressed. These are the WASM binaries before embedding in JavaScript.
 
 ## Memory
 
@@ -197,7 +197,7 @@ zoom 9 and world map tiles, whose rings were repaired, the selection is only the
 | --- | ---: | ---: | ---: | ---: |
 | Zoom 13 tiles | 11 | 0.01% / 0.06% | 0.01% / 0.06% | 0.01% / 0.06% |
 | Zoom 9 tiles | 267 | <0.01% / 0.03% | <0.01% / 0.03% | <0.01% / 0.03% |
-| Masovia, unrepaired rings | 1,468 | 0.83% / 99.64% | 4.70% / 848.04% | 0.11% / 10.87% |
+| Masovia, unrepaired rings | 1,468 | 0.12% / 10.87% | 4.70% / 848.04% | 0.11% / 10.87% |
 | World map tiles | 134 | <0.01% / 0.09% | <0.01% / 0.09% | <0.01% / 0.09% |
 
 The grid can miss narrow features. On self-intersecting rings, an even-odd fill can also differ from the

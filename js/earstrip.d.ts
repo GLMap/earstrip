@@ -12,7 +12,7 @@ declare namespace earstrip {
     function batch(data: Coordinates, polygonStarts: ArrayLike<number>, holeIndices?: ArrayLike<number> | null, holeStarts?: ArrayLike<number> | null, dim?: number): { indices: Uint32Array; offsets: Uint32Array };
     /** How the last polygon was covered. */
     function lastStatus(): 'exact' | 'holes-left-out' | 'approximate' | 'refused' | 'constrained';
-    /** Cut polygons without ears anyway (default) or give up on them, when the constrained triangulation cannot take them. */
+    /** Cover polygons approximately (default) or give up when the constrained triangulation cannot cover them exactly. */
     function setForcedCuts(on: boolean): void;
     /** Send polygons the ears cannot finish to the constrained triangulation (default) or to forced cuts. */
     function setConstrained(on: boolean): void;

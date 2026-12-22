@@ -60,6 +60,11 @@ const bs = strips(bowTie);
 check('bow tie strips: constrained, crossing added', lastStatus() === 'constrained' && bs.points.length === 2 && bs.points[0] === 5 && bs.points[1] === 5);
 t = earstrip(bowTie);
 check('bow tie triangles: input vertices only', lastStatus() !== 'constrained' && t.every((i) => i < 4));
+// a corner that sticks out through another edge a little: that edge is bent through it, and all but a sliver stays
+const pokes = [20.9878296, 52.2394889, 20.9880495, 52.2388499, 20.9889373, 52.2379022, 20.988948, 52.2378464, 20.9882936, 52.2412561, 20.9863329, 52.2412561, 20.9872207, 52.2404366];
+t = earstrip(pokes);
+const kept = area(pokes, t) / area(pokes, [0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 5, 0, 5, 6]);
+check('corner out through an edge: a sliver lost', lastStatus() === 'approximate' && Math.abs(kept - 1) < 0.001, `${(100 * kept).toFixed(2)}% of the area`);
 // past 128 rings the ears are skipped
 const grid = [0, 0, 410, 0, 410, 210, 0, 210], gridHoles = [];
 for (let i = 0; i < 20; ++i)
@@ -132,14 +137,15 @@ function sameDirect(name, data, holeList) {
 }
 sameDirect('square with a hole', withHole, [4]);
 sameDirect('bow tie', bowTie, []);
+sameDirect('corner out through an edge', pokes, []);
 setConstrained(false);
 sameDirect('forced cuts', crossing, []);
 setConstrained(true);
 sameDirect('200 holes', grid, gridHoles);
 sameDirect('lon/lat ring', lonlat, []);
 {
-    const polys = [[], square, withHole, [1, 1], bowTie, grid, cw, [0, 0, 0, 10, 10, 0], []];
-    const holesOf = [[], [], [4], [], [], gridHoles, [], [], []];
+    const polys = [[], square, withHole, [1, 1], bowTie, grid, cw, pokes, [0, 0, 0, 10, 10, 0], []];
+    const holesOf = [[], [], [4], [], [], gridHoles, [], [], [], []];
     const total = polys.reduce((a, p) => a + p.length / 2, 0), totalHoles = holesOf.reduce((a, h) => a + h.length, 0);
     const flat = new Float64Array(2 * total), starts = new Uint32Array(polys.length + 1), hs = new Uint32Array(polys.length + 1), hl = [];
     const expected = [], offsets = [0];

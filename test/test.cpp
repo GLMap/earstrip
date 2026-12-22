@@ -967,6 +967,25 @@ static void constrainedTests()
         printf("%-38s %s  %s\n", "forced cut: strip winding", good ? "PASS" : "FAIL", why.c_str());
         bad += !good;
     }
+    // Without added points edges that cross are bent through a vertex nearby. A corner of these polygons sticks out through
+    // another edge a little: all but slivers must stay, whether the constrained triangulation or the second run unties them.
+    reusable.setExtraPoints(false);
+    for (const bool constrained : {true, false}) {
+        reusable.setConstrained(constrained);
+        const std::string mode = constrained ? "no added points: " : "second run: ";
+        auto expectMost = [&](const char *name, const Poly &poly, double area2) {
+            expect((mode + name).c_str(), poly, earstrip::Status::Approximate, area2, 0, 0.03 * area2);
+        };
+        expectMost("notch", Poly{{{0, 0}, {40, 0}, {40, 40}, {30, 40}, {20, -1}, {10, 40}, {0, 40}}}, 2400);
+        expectMost("tile", Poly{{{124, 1272}, {275, 1386}, {243, 1235}, {236, 1173}, {226, 1173}, {217, 1188}, {209, 1189}, {153, 1241}, {162, 1252}, {177, 1279}, {168, 1299}, {146, 1289}, {120, 1264}}}, 24855);
+        expectMost("lon/lat", Poly{{{20.9878296, 52.2394889}, {20.9880495, 52.2388499}, {20.9889373, 52.2379022}, {20.988948, 52.2378464}, {20.9882936, 52.2412561}, {20.9863329, 52.2412561}, {20.9872207, 52.2404366}}}, 6.175204e-6);
+    }
+    // the ring goes around a part of its inside twice: that loop must not be drawn again
+    expect("second run: loop inside", Poly{{{20, 0}, {100, 0}, {100, 100}, {90, 100}, {80, -1}, {70, 100}, {0, 100}, {0, 20}, {60, 40}, {60, 80}, {20, 80}}}, earstrip::Status::Approximate, 17660, 0);
+    // a hole whose corner sticks out of the outer ring is cut out as well
+    reusable.setConstrained(true);
+    expect("no added points: hole", Poly{{{0, 0}, {100, 0}, {100, 100}, {0, 100}}, {{50, 40}, {101, 50}, {50, 60}}}, earstrip::Status::Approximate, 18980, 0, 190);
+    reusable.setExtraPoints(true);
     // list mode gives what triangles() makes of the strips, for constrained polygons too
     {
         const Poly polys[] = {{{{0, 0}, {10, 10}, {10, 0}, {0, 10}}}, {{{0, 0}, {20, 20}, {20, 0}, {0, 10}}}};
@@ -1117,6 +1136,12 @@ static void reuseTests()
     }
     printf("%-38s %s  %d polygons spoiled\n", "coordinates that are not finite", spoiled ? "FAIL" : "PASS", spoiled);
     failures += spoiled != 0;
+
+    // The turns overflow. When forced cuts leave two vertices, nothing may pass for an ear: there is no room for its indices.
+    t.run(Polygon{{{6, -1e308}, {1, 6}, {1, 5}, {3, 1}, {7, 1e308}}});
+    const size_t triangles = t.strips().size() - 2 * t.stripEnds().size();
+    printf("%-38s %s  %zu triangles\n", "forced cuts: end with the last triangle", triangles == 3 ? "PASS" : "FAIL", triangles);
+    failures += triangles != 3;
 }
 
 // The ears take whole coordinates less than 2^14 away from the first vertex as 16-bit numbers, all others as doubles. Both
@@ -1552,13 +1577,16 @@ int main()
     // The closing edge is alone in the last block. Only its endpoint at vertex 0 brings
     // that block into the y range of the edge from 1 to 2, which it crosses.
     {
-        Rings bow = {{{0, 0}, {0, 10}}};
+        std::vector<std::array<double, 2>> bow = {{0, 0}, {0, 10}};
         for (int y = 96; y <= 126; ++y)
-            bow[0].push_back({128, y});
+            bow.push_back({128, (double)y});
         earstrip::Triangulator<uint32_t> t;
         t.setConstrained(false);
-        const bool good = t.run(bow) == earstrip::Status::Approximate && t.strips() == std::vector<uint32_t>{0, 32, 1};
-        printf("%-38s %s\n", "crossing on the last block", good ? "PASS" : "FAIL");
+        double area = 0;
+        std::string why;
+        // the lobe of 1 to 32, whose corner moves from the crossing to vertex 1
+        const bool good = t.run(std::vector<std::vector<std::array<double, 2>>>{bow}) == earstrip::Status::Approximate && cover(t, bow, area, why) && area == 30 * 128;
+        printf("%-38s %s  %s\n", "crossing on the last block", good ? "PASS" : "FAIL", why.c_str());
         failures += !good;
     }
 
