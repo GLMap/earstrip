@@ -54,8 +54,9 @@ declare const direct: {
     run(vertexCount: number, holeCount?: number, mode?: 'restart' | 'strips' | 'triangles', dim?: number): DirectResult;
     /** Views to write a batch into, as batch() takes it. */
     batchInput(polygons: number, vertexCount: number, holeCount?: number, dim?: number): { coords: Float64Array; holes: Uint32Array; polygonStarts: Uint32Array; holeStarts: Uint32Array };
-    /** Every polygon of the batch input as a triangle list or one restart index buffer. */
-    batch(polygons: number, dim?: number, output?: 'triangles' | 'restart'): { indices: Uint32Array; offsets: Uint32Array };
+    /** Every polygon of the batch input as a triangle list or one restart index buffer. overwriteCoords (default off)
+     * saves memory: the indices go over the coordinates, which are lost. */
+    batch(polygons: number, dim?: number, output?: 'triangles' | 'restart', overwriteCoords?: boolean): { indices: Uint32Array; offsets: Uint32Array };
 };
 
 export { direct };

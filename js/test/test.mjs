@@ -176,8 +176,54 @@ sameDirect('lon/lat ring', lonlat, []);
     for (let k = 0; k < easy.indices.length; k += 3) listed.push([easy.indices[k], easy.indices[k + 1], easy.indices[k + 2]]);
     good = good && restart.map(key).sort().join(';') === listed.map(key).sort().join(';');
     check('direct: batch, triangles and restart', good);
+    // the same with the output over the coordinates
+    let over = true;
+    for (const mode of ['triangles', 'restart']) {
+        const write = () => {
+            const to = direct.batchInput(polys.length, total, totalHoles);
+            to.coords.set(flat);
+            to.polygonStarts.set(starts);
+            to.holes.set(hl);
+            to.holeStarts.set(hs);
+        };
+        write();
+        const apart = direct.batch(polys.length, 2, mode), want = [Array.from(apart.indices), Array.from(apart.offsets)].join(';');
+        write();
+        const same = direct.batch(polys.length, 2, mode, true);
+        over = over && [Array.from(same.indices), Array.from(same.offsets)].join(';') === want;
+    }
+    check('direct: batch over its coordinates', over);
     const empty = direct.batch(0);
     check('direct: empty batch after a full one', empty.indices.length === 0 && empty.offsets.length === 1 && empty.offsets[0] === 0);
+}
+
+// Circles inside each other that run the same way, joined into one ring. The constrained triangulation, first with this
+// many holes, makes nearly two triangles for every vertex of them: more than fit in the place of the coordinates.
+{
+    const ring = [], at = (r, i) => [Math.round(r * 1000 * Math.cos(i * Math.PI / 32)), Math.round(r * 1000 * Math.sin(i * Math.PI / 32))];
+    for (let r = 1; r <= 40; ++r) for (let i = 0; i <= 64; ++i) ring.push(...at(r, i % 64));
+    for (let r = 39; r > 1; --r) ring.push(...at(r, 0));
+    const points = [];
+    for (let h = 0; h < 130; ++h) {
+        points.push(ring.length / 2);
+        ring.push(0, 0); // a hole of a single point covers nothing
+    }
+    const one = earstrip(ring, points), n = ring.length / 2, covered = lastStatus();
+    const flat = [], expected = [], starts = [0], holes = [], holeStarts = [0];
+    for (let k = 0; k < 5; ++k) {
+        for (const v of ring) flat.push(v);
+        for (const index of one) expected.push(k * n + index);
+        starts.push((k + 1) * n);
+        holes.push(...points);
+        holeStarts.push(holes.length);
+    }
+    shrink();
+    let good = true;
+    for (let round = 0; round < 2; ++round) {
+        const r = batch(flat, starts, holes, holeStarts);
+        good = good && r.indices.length === expected.length && r.indices.every((x, i) => x === expected[i]) && r.offsets.every((x, i) => x === i * one.length);
+    }
+    check('batch larger than its coordinates', good && covered === 'constrained' && 4 * expected.length > 8 * flat.length + 24 * holes.length);
 }
 
 // The input views follow the buffers when other calls move them.

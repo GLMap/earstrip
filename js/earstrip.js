@@ -117,15 +117,16 @@ export function strips(data, holeIndices, dim = 2) {
 // k's triangles are indices[offsets[k] .. offsets[k + 1]).
 export function batch(data, polygonStarts, holeIndices, holeStarts, dim = 2) {
     const polygons = polygonStarts.length - 1;
-    load(data, holeIndices, dim);
-    const s = ex.reserveBatch(polygons);
+    const input = direct.batchInput(polygons, data.length, holeIndices ? holeIndices.length : 0, 1);
+    input.coords.set(data);
+    input.polygonStarts.set(polygonStarts);
+    if (holeIndices) input.holes.set(holeIndices);
+    if (holeStarts) input.holeStarts.set(holeStarts);
+    else input.holeStarts.fill(0);
+    // the coordinates are a copy, so the indices may go over it
+    const count = ex.triangulateBatch(polygons, dim, 0, 1);
     views();
-    u32.set(polygonStarts, s >> 2);
-    if (holeStarts) u32.set(holeStarts, ex.batchHoleStarts() >> 2);
-    else u32.fill(0, ex.batchHoleStarts() >> 2, (ex.batchHoleStarts() >> 2) + polygons + 1);
-    const count = ex.triangulateBatch(polygons, dim, 0);
-    views();
-    const out = ex.output() >> 2, off = ex.offsets() >> 2;
+    const out = u32[layout + 4] >> 2, off = ex.offsets() >> 2;
     return { indices: u32.slice(out, out + count), offsets: u32.slice(off, off + polygons + 1) };
 }
 
@@ -237,9 +238,9 @@ export const direct = {
     // Views to write a batch into: { coords, polygonStarts, holes, holeStarts }, as batch() takes them.
     batchInput(polygons, vertexCount, holeCount = 0, dim = 2) {
         if (!ex) throw new Error('earstrip: the WebAssembly module is not compiled yet, await ready first');
-        ex.reserveAll(vertexCount * dim, holeCount, polygons);
+        const c = ex.reserveAll(vertexCount * dim, holeCount, polygons) >>> 3;
         views();
-        const c = u32[layout] >> 3, h = u32[layout + 2] >> 2, s = ex.batchStarts() >> 2, hs = ex.batchHoleStarts() >> 2;
+        const h = u32[layout + 2] >> 2, s = ex.batchStarts() >> 2, hs = ex.batchHoleStarts() >> 2;
         return {
             coords: f64.subarray(c, c + vertexCount * dim),
             holes: u32.subarray(h, h + holeCount),
@@ -250,10 +251,11 @@ export const direct = {
     // Every polygon of the batch input: { indices, offsets } as views, indices counting from the batch's first vertex.
     // output 'triangles' (default) or 'restart': one restart index buffer for the whole batch, polygon k's part
     // starting at offsets[k] (with a restart index unless it is the first). Every index is an input vertex.
-    batch(polygons, dim = 2, output = 'triangles') {
-        const count = ex.triangulateBatch(polygons, dim, output === 'restart' ? 1 : 0);
+    // overwriteCoords saves memory: the indices go over the coordinates, which are lost.
+    batch(polygons, dim = 2, output = 'triangles', overwriteCoords = false) {
+        const count = ex.triangulateBatch(polygons, dim, output === 'restart' ? 1 : 0, overwriteCoords ? 1 : 0);
         views();
-        const o = ex.output() >> 2, off = ex.offsets() >> 2;
+        const o = u32[layout + 4] >> 2, off = ex.offsets() >> 2;
         return { indices: u32.subarray(o, o + count), offsets: u32.subarray(off, off + polygons + 1) };
     },
 };

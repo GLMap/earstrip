@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -1040,6 +1041,256 @@ static void constrainedTests()
     failures += bad;
 }
 
+// Crossing rings of every size and scale, one after another in the same triangulators: nothing of the polygon before may
+// show in a result, and list mode gives what triangles() makes of the strips, whichever way the polygon was covered.
+static void reuseTests()
+{
+    using Point = std::array<double, 2>;
+    using Polygon = std::vector<std::vector<Point>>;
+    std::mt19937 rng(4242);
+    auto below = [&](uint32_t n) { return (double)(rng() % n); };
+    auto crossing = [&](uint32_t longest) {
+        Polygon polygon;
+        const double scale[] = {1, 0.1, 1000, 100000, 1e-3}, step = scale[rng() % 5], offset = rng() % 3 ? 0 : 1e6;
+        const uint32_t span = 8u << rng() % 9;
+        for (uint32_t r = 0, rings = 1 + rng() % 4; r < rings; ++r) {
+            std::vector<Point> ring;
+            for (uint32_t i = 0, n = 3 + rng() % (r ? 8 : longest); i < n; ++i) {
+                // the outer ring a zigzag with some points thrown in, holes anywhere
+                const double x = !r && rng() % 8 ? (double)(i * span / n) : below(span), y = !r && i % 2 ? below(span / 4) : below(span);
+                ring.push_back({x * step + offset, y * step - offset});
+            }
+            polygon.push_back(ring);
+        }
+        return polygon;
+    };
+    using Triangulator = earstrip::Triangulator<uint32_t>;
+    auto same = [](const Triangulator &a, const Triangulator &b) {
+        return a.strips() == b.strips() && a.stripEnds() == b.stripEnds() && a.stripClockwise() == b.stripClockwise() && a.holesLeftOut() == b.holesLeftOut();
+    };
+    int reused = 0, lists = 0, appended = 0, seen[5] = {};
+    for (int mode = 0; mode < 8; ++mode) {
+        Triangulator strips, list;
+        for (Triangulator *t : {&strips, &list}) {
+            t->setConstrained(!(mode & 1));
+            t->setExtraPoints(!(mode & 2));
+            t->setForcedCuts(!(mode & 4));
+        }
+        list.setTriangleList(true);
+        std::vector<uint32_t> tris, all, expected;
+        for (int i = 0; i < 1500; ++i) {
+            const Polygon polygon = crossing(60);
+            Triangulator fresh = strips;
+            fresh.shrink();
+            const earstrip::Status status = strips.run(polygon);
+            seen[(int)status]++;
+            reused += fresh.run(polygon) != status || !same(strips, fresh);
+            strips.triangles(tris);
+            lists += list.run(polygon) != status || list.triangleList() != tris || !list.strips().empty() || !list.stripEnds().empty();
+            all.assign(1, 7);
+            expected.assign(1, 7);
+            list.appendTriangles(all, 5);
+            strips.appendTriangles(expected, 5);
+            appended += all != expected;
+        }
+    }
+    const bool everyStatus = seen[0] && seen[1] && seen[2] && seen[3] && seen[4];
+    printf("%-38s %s  %d differ\n", "crossing rings: reused as fresh", reused || !everyStatus ? "FAIL" : "PASS", reused);
+    printf("%-38s %s  %d differ\n", "crossing rings: triangle list mode", lists ? "FAIL" : "PASS", lists);
+    printf("%-38s %s  %d differ\n", "crossing rings: append in list mode", appended ? "FAIL" : "PASS", appended);
+    failures += (reused || !everyStatus) + (lists != 0) + (appended != 0);
+
+    // What is not a finite number has no right answer. It must neither crash nor spoil the polygon after it.
+    const double inf = std::numeric_limits<double>::infinity(), bad[] = {inf, -inf, std::numeric_limits<double>::quiet_NaN(), 1e308, -1e308};
+    int spoiled = 0;
+    Triangulator t, u;
+    t.setConstrained(false);
+    u.setConstrained(false);
+    for (int i = 0; i < 3000; ++i) {
+        Polygon polygon = crossing(600);
+        for (int k = rng() % 4; k >= 0; --k)
+            polygon[0][rng() % polygon[0].size()][rng() % 2] = bad[rng() % 5];
+        t.run(polygon);
+        polygon = crossing(60);
+        u.shrink();
+        spoiled += t.run(polygon) != u.run(polygon) || !same(t, u);
+    }
+    printf("%-38s %s  %d polygons spoiled\n", "coordinates that are not finite", spoiled ? "FAIL" : "PASS", spoiled);
+    failures += spoiled != 0;
+}
+
+// The ears take whole coordinates less than 2^14 away from the first vertex as 16-bit numbers, all others as doubles. Both
+// must give the same strips and lists, whatever the type of the coordinates and the index.
+static void coordinateTests()
+{
+    using Triangulator = earstrip::Triangulator<uint32_t>;
+    constexpr int32_t Reach = 1 << 14;
+    std::mt19937 rng(1414);
+    auto below = [&](uint32_t n) { return (int32_t)(rng() % n); };
+    // A ring of n points around the middle
+    auto around = [&](Pt middle, double radius, int n) {
+        std::vector<Pt> ring;
+        for (int i = 0; i < n; ++i) {
+            const double angle = 2 * Pi * i / n, d = radius * (0.4 + 0.0006 * below(1000));
+            ring.push_back({middle.x + (int32_t)std::lround(d * std::cos(angle)), middle.y + (int32_t)std::lround(d * std::sin(angle))});
+        }
+        return ring;
+    };
+    // Not all of these polygons are valid.
+    auto random = [&] {
+        Rings rings;
+        const int32_t radius = below(3) ? 4 << below(12) : 2 + below(5), cell = radius / 8 + 1;
+        const int32_t ends[] = {-Reach - below(2), -Reach, 1 - Reach, -1, 0, 1, Reach - 2, Reach - 1, Reach - 1 + below(2)};
+        switch (below(5)) {
+        case 0: // points anywhere
+            rings.resize(1 + below(3));
+            for (auto &ring : rings)
+                for (int n = 3 + below(20); n > 0; --n)
+                    ring.push_back({below(2 * radius), below(2 * radius)});
+            break;
+        case 1: // points at the ends of the 16 bits and next to them
+            rings = {{{0, 0}}};
+            for (int n = 2 + below(12); n > 0; --n)
+                rings[0].push_back({ends[below(9)], ends[below(9)]});
+            break;
+        case 2: // up to 64 holes, some of them touching or crossing
+            rings.push_back(around({0, 0}, 1.8 * radius, 3 + below(100)));
+            for (int r = below(65) - 1; r >= 0; --r)
+                rings.push_back(around({(2 * (r % 8) - 7) * cell / 2, (2 * (r / 8) - 7) * cell / 2}, 0.6 * cell, 3 + below(7)));
+            break;
+        case 3: // about as many vertices as 8-bit indices can count
+            rings = {around({0, 0}, radius, 250 + below(9)), around({0, 0}, radius / 9.0, 3)};
+            break;
+        default:
+            rings.push_back(around({0, 0}, radius, 3 + below(below(2) ? 7 : 40)));
+        }
+        // either orientation, some points repeated, some rings closed
+        for (auto &ring : rings) {
+            if (below(2))
+                std::reverse(ring.begin() + 1, ring.end());
+            for (int k = below(4); k > 1; --k) {
+                const int at = below((uint32_t)ring.size());
+                const Pt p = ring[at];
+                ring.insert(ring.begin() + at, 1 + below(3), p);
+            }
+            if (!below(4))
+                ring.push_back(ring[0]);
+        }
+        return rings;
+    };
+    // The same with the first vertex at dx, dy, all times scale, as pairs of two types
+    auto as = [](auto x, auto y, const Rings &rings, double scale = 1, double dx = 0, double dy = 0) {
+        std::vector<std::vector<std::pair<decltype(x), decltype(y)>>> result;
+        for (const auto &ring : rings) {
+            result.emplace_back();
+            for (Pt p : ring)
+                result.back().push_back({(decltype(x))((p.x - rings[0][0].x + dx) * scale), (decltype(y))((p.y - rings[0][0].y + dy) * scale)});
+        }
+        return result;
+    };
+    Triangulator expected, strips, list;
+    earstrip::Triangulator<uint8_t> bytes;
+    earstrip::Triangulator<uint16_t> halves;
+    int differ = 0, seen[5] = {};
+    bool forced = true; // without forced cuts a polygon that is not valid shows what the ears did
+    std::vector<uint32_t> triangles;
+    // As good as new but for what is left in its memory: after a polygon that needs doubles the next ones get them untried
+    auto reset = [&](auto &t) {
+        t = std::decay_t<decltype(t)>();
+        t.setConstrained(false);
+        t.setForcedCuts(forced);
+    };
+    auto expect = [&](const auto &polygon) {
+        reset(expected);
+        seen[(int)expected.run(polygon)]++;
+        expected.triangles(triangles);
+    };
+    auto same = [&](auto &t, const auto &polygon) {
+        const auto &s = t.strips();
+        reset(t);
+        t.run(polygon);
+        differ += !std::equal(s.begin(), s.end(), expected.strips().begin(), expected.strips().end()) || t.stripEnds() != expected.stripEnds() ||
+                  t.stripClockwise() != expected.stripClockwise() || t.holesLeftOut() != expected.holesLeftOut();
+    };
+    auto both = [&](const auto &polygon) {
+        same(strips, polygon);
+        reset(list);
+        list.setTriangleList(true);
+        list.run(polygon);
+        differ += list.triangleList() != triangles;
+    };
+    const double wide = 1 << 20; // with this scale nothing is near the first vertex
+    for (int i = 0; i < 2000; ++i) {
+        const Rings rings = random();
+        forced = i % 4 == 0;
+        size_t vertices = 0;
+        for (const auto &ring : rings)
+            vertices += ring.size();
+        expect(as(0.0, 0.0, rings, wide));
+        both(as(int16_t(), int16_t(), rings));
+        both(as(int32_t(), int32_t(), rings));
+        both(as(0.0f, 0.0f, rings));
+        both(as(0.0, 0.0, rings));
+        both(as(0.0, 0.0, rings, 1 / 4.0));
+        both(as(int64_t(), int64_t(), rings, wide));
+        if (vertices <= 256)
+            same(bytes, as(int16_t(), int32_t(), rings));
+        // here the numbers of y do not fit a float
+        expect(as(0.0, 0.0, rings, 1, 0, (1 << 24) + 1));
+        both(as(0.0f, int32_t(), rings, 1, 0, (1 << 24) + 1));
+        // and here the differences are whole numbers only after rounding
+        expect(as(0.0, 0.0, rings, wide, 0.7, 0.9));
+        both(as(0.0, 0.0, rings, 1, 0.7, 0.9));
+    }
+    differ += !seen[0] + !seen[1] + !seen[2] + !seen[3];
+    printf("%-38s %s  %d differ\n", "coordinates of any type and scale", differ ? "FAIL" : "PASS", differ);
+    failures += differ != 0;
+
+    // 16-bit links can join 65,535 vertices and bridge ends. Most of these vertices are repeated.
+    differ = 0;
+    forced = false;
+    for (uint32_t nodes = 65533; nodes <= 65538; ++nodes) {
+        Rings rings = {around({0, 0}, 9000, 200)};
+        for (int k = 0; k < 9; ++k)
+            rings.push_back(around({(k % 3 - 1) * 1500, (k / 3 - 1) * 1500}, 600, 20));
+        for (uint32_t k = 200 + 9 * 22; k < nodes; k += 256) {
+            auto &ring = rings[k / 256 % rings.size()];
+            const uint32_t at = (uint32_t)below((uint32_t)ring.size());
+            const Pt p = ring[at];
+            ring.insert(ring.begin() + at, std::min(256u, nodes - k), p);
+        }
+        expect(as(0.0, 0.0, rings, wide));
+        both(as(int16_t(), int16_t(), rings));
+        same(halves, as(0.0, 0.0, rings));
+    }
+    printf("%-38s %s  %d differ\n", "around 65,535 nodes", differ ? "FAIL" : "PASS", differ);
+    failures += differ != 0;
+
+    // The outline of a world tile turned by 45 degrees: rounding must not bend the straight corners on its sides so that the
+    // ears get stuck.
+    int stuck = 0;
+    for (int size : {1, 3, 5, 10, 11, 100, 360, 1000}) {
+        std::vector<std::vector<std::array<double, 2>>> tile(1);
+        for (int side = 0; side < 4; ++side) {
+            for (double u : {0, 1, 4095, 4096, 8191, 8192, 12287, 12288, 16382}) {
+                const double end = 16383, x[] = {0, u, end, end - u}, y[] = {u, end, end - u, 0}, scale = std::sqrt(0.5);
+                tile[0].push_back({(x[side] - y[side]) * scale / size, (x[side] + y[side]) * scale / size});
+            }
+        }
+        for (int start = 0; start < 72; ++start) {
+            stuck += strips.run(tile) != earstrip::Status::Exact;
+            std::rotate(tile[0].begin(), tile[0].begin() + 1, tile[0].end());
+            if (start == 35)
+                std::reverse(tile[0].begin(), tile[0].end());
+        }
+    }
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 12
+    stuck = 0; // this compiler fuses the products where the processor can, see detail::cross()
+#endif
+    printf("%-38s %s  %d get stuck\n", "straight corners turned by 45 degrees", stuck ? "FAIL" : "PASS", stuck);
+    failures += stuck != 0;
+}
+
 int main()
 {
     const std::vector<Pt> square = {{0, 0}, {10, 0}, {10, 10}, {0, 10}};
@@ -1064,6 +1315,7 @@ int main()
     check("hole vertex on horizontal outer edge", {square, {{6, 10}, {3, 8}, {5, 6}}}, true);
     check("hole touching other hole", {scaled(square, 2), {{2, 2}, {8, 2}, {8, 8}, {2, 8}}, {{8, 8}, {14, 9}, {9, 14}}}, true);
     check("holes touching outer and each other", {{{0, 0}, {10, 0}, {10, 10}, {0, 10}, {0, 5}}, {{0, 5}, {5, 3}, {5, 7}}, {{5, 7}, {8, 9}, {9, 4}}}, true);
+    check("hole touching itself and other hole", {square, {{6, 5}, {5, 4}, {5, 5}, {4, 4}, {3, 4}, {5, 5}}, {{5, 5}, {4, 5}, {7, 7}}}, true);
     check("duplicates and collinear", {{{0, 0}, {0, 0}, {5, 0}, {10, 0}, {10, 0}, {10, 5}, {10, 10}, {5, 10}, {5, 10}, {0, 10}, {0, 5}, {0, 0}}}, true);
     check("collinear concave", {{{0, 0}, {4, 0}, {8, 0}, {8, 4}, {6, 4}, {4, 4}, {4, 8}, {2, 8}, {0, 8}, {0, 4}}}, true);
     // a spike makes the ring non-simple: its ears may be cut before the cleanup sees it, so refusing is allowed
@@ -1436,6 +1688,8 @@ int main()
     }
 
     constrainedTests();
+    reuseTests();
+    coordinateTests();
 
     printf("%s: %d failures\n", failures ? "FAILED" : "OK", failures);
     return failures ? 1 : 0;

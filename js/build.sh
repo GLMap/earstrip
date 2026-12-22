@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds the module twice with Emscripten (EMSDK=<emsdk dir>): dist/earstrip.wasm with WebAssembly SIMD, where the
-# ear test takes two blockers at a time (Chrome 91, Firefox 89, Safari 16.4, Node 16.4 and later), and
+# ear test takes four blockers at a time (Chrome 91, Firefox 89, Safari 16.4, Node 16.4 and later), and
 # dist/earstrip-scalar.wasm without it for older engines; dist/wasm.js and dist/wasm-scalar.js inline them as base64.
 set -e
 cd "$(dirname "$0")"
