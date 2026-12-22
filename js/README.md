@@ -121,7 +121,7 @@ they are. A batch also saves crossing into WebAssembly for every polygon. In Nod
 zoom 13 dataset used 780 MB of WebAssembly linear memory, down from 1,293 MB in 0.5.0. Both measurements
 started with a fresh module and include the input and output buffers.
 
-On 1,468 difficult polygons of an older map with unrepaired rings, the [native coverage check](https://github.com/GLMap/earstrip/blob/v0.6.0/BENCHMARKS.md#coverage-on-difficult-polygons)
+On 1,468 difficult polygons of an older map with unrepaired rings, the [native coverage check](https://github.com/GLMap/earstrip/blob/v0.6.1/BENCHMARKS.md#coverage-on-difficult-polygons)
 measured average pixel errors of 0.12% for lists restricted to input vertices, 0.11% for strips that can add
 crossing points and 4.70% for earcut.hpp. The reference was the even-odd fill of the rings.
 

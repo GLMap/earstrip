@@ -6,6 +6,11 @@ The comparison uses earcut.hpp and earcut.js 3.2.4, the one with [other librarie
 3.2.5. We built the native benchmarks with Apple Clang 21 and the WebAssembly modules with Emscripten 7.0.1-git.
 [Checking the numbers](README.md#checking-the-numbers) has the build and run commands for the timings.
 
+The times and the memory use are those of 0.6.0. 0.6.1 changes how crossing rings are covered when no points may be
+added, and its times are the same within the noise. The module sizes and the errors on
+[converted](#coordinates-beyond-16-bits) and [difficult](#coverage-on-difficult-polygons) polygons were measured again
+with it.
+
 ## Native C++
 
 Both libraries reuse their buffers and write 32-bit indices. For the two list columns every index refers to an
